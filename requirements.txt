@@ -11,4 +11,4 @@ scipy
 nibabel
 edfio 
 statsmodels
-
+trame-pyvista
