@@ -12,20 +12,8 @@ original project. The PyVista scene is rendered in the browser with stpyvista.
 from __future__ import annotations
 
 import json
-import multiprocessing as mp
-import sys
 from pathlib import Path
 from typing import Optional
-
-# stpyvista creates a Trame subprocess whose target contains a local function.
-# Python 3.14 uses forkserver by default on POSIX, which tries to pickle that
-# function and fails. On Linux, use fork so the child inherits the renderer
-# state without pickling it. This must be configured before stpyvista is used.
-if sys.platform.startswith("linux"):
-    try:
-        mp.set_start_method("fork", force=True)
-    except (RuntimeError, ValueError):
-        pass
 
 import numpy as np
 import streamlit as st
@@ -438,8 +426,8 @@ def main():
                     show_axes, show_scalp, show_tracts, camera_view,
                 )
             try:
-                with st.spinner("Sending 3D scene to the browser…"):
-                    stpyvista(plotter, key="infant-brain-view")
+                with st.spinner("Exporting interactive 3D scene… (Panel backend)"):
+                    stpyvista(plotter, backend="panel", key="infant-brain-view")
             finally:
                 plotter.close()
             st.caption(

@@ -1,6 +1,7 @@
 # Runtime dependencies for the Infant Brain 3D Visualizer
+streamlit>=1.51.0
 numpy
-stpyvista
+stpyvista>=0.2.1
 pyvista
 pyvistaqt
 vtk
@@ -9,6 +10,9 @@ scipy
 PySide6
 nibabel
 edfio
+
+
+
 
 
 # The script imports `compute_effective_connectivity` from `effconn`.
