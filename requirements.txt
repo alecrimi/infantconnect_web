@@ -10,3 +10,5 @@ mne
 scipy 
 nibabel
 edfio 
+statsmodels
+
