@@ -1,4 +1,12 @@
-streamlit>=1.32
+streamlit>=1.51
 numpy>=1.24
 plotly>=5.18
 meshio>=5.3
+
+pyvista
+pyvistaqt
+vtk
+mne
+scipy 
+nibabel
+edfio 
