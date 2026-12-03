@@ -1495,6 +1495,16 @@ if S["effconn_cb"]:
 S["_effconn_prev"] = S["effconn_cb"]
 S.pop("_shot_png", None)
 
+st.info(
+    "**This is the limited demo version of the infant-brain-viewer.** "
+    "To use all functionality, install the whole tool locally: "
+    "[github.com/alecrimi/infantconnect](https://github.com/alecrimi/infantconnect)\n\n"
+    "Paper: A. Crimi, P. Gryboś, "
+    "[*InfantConnect: integrating developmental brain atlases and "
+    "electrophysiological network analysis*](https://arxiv.org/abs/2611.26911), "
+    "arXiv:2611.26911, 2026."
+)
+
 # ---- controls ---------------------------------------------------------------
 age_min, age_max = min(available_ages), max(max(available_ages), DISPLAY_MAX_AGE_MONTHS)
 c_age, c_age_lbl = st.columns([9, 1])
