@@ -8,7 +8,7 @@ top of the LORETA heat map and next to the tractography):
     filled_mesh()    translucent copy of the surface coloured by region
 
 Labels are attached to vertices, so they only apply to a surface whose vertex
-count equals the label file (all surface types of one atlas age/hemisphere).
+count equals the label file (the outer surface of that age/hemisphere).
 """
 import colorsys
 import json
@@ -36,6 +36,8 @@ AAL_FULL_NAMES = {
     "SFGmed": "Superior frontal gyrus, medial part",
     "ORBsupmed": "Superior frontal gyrus, medial orbital part",
     "REC": "Gyrus rectus",
+    "ORBmed": "Superior frontal gyrus, medial orbital part",
+    "MCG": "Median cingulate and paracingulate gyri",
     "INS": "Insula",
     "ACG": "Anterior cingulate and paracingulate gyri",
     "DCG": "Median cingulate and paracingulate gyri",

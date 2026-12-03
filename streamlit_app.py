@@ -86,10 +86,7 @@ MONTAGE_SURF_CANDIDATES = ("surf/10-20-montage.surf",)
 MONTAGE_ALL_CANDIDATES = MONTAGE_FIF_CANDIDATES + MONTAGE_SURF_CANDIDATES
 
 SURFACE_TYPES = {
-    "Outer surface": "outer",
-    "Middle surface": "middle",
-    "Inner surface": "inner",
-    "Inflated surface": "inflated",
+    "Outer surface": "outer" 
 }
 
 
