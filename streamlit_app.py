@@ -61,12 +61,7 @@ SCALP_CANDIDATES = (
 )
 MONTAGE_FIF_CANDIDATES = ("montages/10-20-montage.fif",)
 MONTAGE_SURF_CANDIDATES = ("surf/10-20-montage.surf",)
-SURFACE_TYPES = {
-    "Outer surface": "outer",
-    "Middle surface": "middle",
-    "Inner surface": "inner",
-    "Inflated surface": "inflated",
-}
+SURFACE_TYPES = {"Outer cortex": "outer"}
 
 
 def load_atlas() -> dict:
@@ -432,7 +427,9 @@ def main():
         if age != requested_age:
             st.caption(f"Showing nearest available atlas age: **{age} months**")
         hemisphere = st.selectbox("Hemisphere", ["Both", "Left", "Right"])
-        surface_label = st.selectbox("Surface", list(SURFACE_TYPES))
+        # Only the outer cortical surface is supported/displayed.
+        surface_label = "Outer cortex"
+        st.caption("Surface: Outer cortex only")
         rendering = st.selectbox("Rendering", ["Smooth", "Flat", "Wireframe"])
         st.divider()
         show_axes = st.checkbox("Show 3D axes", value=False)
@@ -455,9 +452,9 @@ def main():
                     show_axes, show_scalp, show_tracts, camera_view,
                 )
                 try:
-                    stpyvista(plotter, key="infant-brain-view", panel_kwargs={
-                        "height": 720,
-                    })
+                    # Keep arguments compatible with both the Panel and Trame
+                    # backends used by different stpyvista versions.
+                    stpyvista(plotter, key="infant-brain-view")
                 finally:
                     plotter.close()
             st.caption(
