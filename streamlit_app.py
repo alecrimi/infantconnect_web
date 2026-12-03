@@ -1497,7 +1497,7 @@ S.pop("_shot_png", None)
 
 st.info(
     "**This is the limited demo version of the infant-brain-viewer.** "
-    "To use all functionality, install the whole tool locally: "
+    "To use all functionalities, install the whole tool locally: "
     "[github.com/alecrimi/infantconnect](https://github.com/alecrimi/infantconnect)\n\n"
     "Paper: A. Crimi, P. Gryboś, "
     "[*InfantConnect: integrating developmental brain atlases and "
