@@ -12,3 +12,4 @@ nibabel
 edfio 
 statsmodels
 trame-pyvista
+nest_asyncio2
