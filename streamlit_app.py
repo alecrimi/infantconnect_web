@@ -363,9 +363,9 @@ def flash(kind, text):
 # ----------------------------------------------------------------- cached data
 @st.cache_resource(show_spinner="Preparing cortical atlas ...")
 def get_atlas():
-    ensure_atlas_ready = _sibling("atlas_setup").ensure_atlas_ready
-    if not ensure_atlas_ready():
-        raise RuntimeError("Atlas setup was not completed.")
+    #ensure_atlas_ready = _sibling("atlas_setup").ensure_atlas_ready
+    #if not ensure_atlas_ready():
+    #    raise RuntimeError("Atlas setup was not completed.")
     if not MANIFEST.is_file():
         raise FileNotFoundError(f"Manifest not found:\n{MANIFEST}")
     with MANIFEST.open("r", encoding="utf-8") as f:
