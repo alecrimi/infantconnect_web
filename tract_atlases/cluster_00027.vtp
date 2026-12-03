@@ -1,0 +1,101 @@
+<?xml version="1.0"?>
+<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian" header_type="UInt32" compressor="vtkZLibDataCompressor">
+  <PolyData>
+    <FieldData>
+      <Array type="String" Name="SPACE" NumberOfTuples="1" format="binary">
+        AQAAAACAAAAEAAAADAAAAA==eNoLcgxmAAACtQDn
+      </Array>
+    </FieldData>
+    <Piece NumberOfPoints="196" NumberOfVerts="0" NumberOfLines="4" NumberOfStrips="0" NumberOfPolys="0">
+      <PointData>
+        <DataArray type="Float32" Name="Subject_ID" format="binary" RangeMin="132" RangeMax="178">
+          AQAAAACAAAAQAwAAGQAAAA==eNpjYGBxZhj0WHiEYekhio2GPAYA9T9G0Q==
+        </DataArray>
+        <DataArray type="Float32" Name="Hemisphere" format="binary" RangeMin="-1" RangeMax="1">
+          AQAAAACAAAAQAwAAFQAAAA==eNpjYGiwZxjFgw3vH8UDgwHfUsG9
+        </DataArray>
+      </PointData>
+      <CellData>
+        <DataArray type="Float32" Name="EmbeddingCoordinate" NumberOfComponents="10" format="binary" RangeMin="2.9254703088738765" RangeMax="3.9096687197267386">
+          AQAAAACAAACgAAAAqwAAAA==eNoBoABf/zFtJb8JohO/K2dPvu+ecb01EoG/NtqpP/dGBsB8sJY+nc+5v/bJTb/Hpdy+boYXv978/T1eLh6+eH1lvwwanj8y8AXA7vk5Pq/ngr+SMeK+9BWoviriRb8hGJS9o3E2PoYSlL9ZiQVAGNQQwEIp+z7vZOm/LhrQvgE7HL9IrBG/J2jWvWAyMr52J26/3xq4PzLHCsCuUSM+pLnLv0mje798o0+v
+          <InformationKey name="L2_NORM_RANGE" location="vtkDataArray" length="2">
+            <Value index="0">
+              2.9254703089
+            </Value>
+            <Value index="1">
+              3.9096687197
+            </Value>
+          </InformationKey>
+        </DataArray>
+        <DataArray type="Int32" Name="ClusterNumber" format="binary" RangeMin="26" RangeMax="26">
+          AQAAAACAAAAQAAAADgAAAA==eNqTYmBgkELCAAQgAGk=
+        </DataArray>
+        <DataArray type="UInt8" Name="EmbeddingColor" NumberOfComponents="3" format="binary" RangeMin="193.53810994220234" RangeMax="216.92394980729998">
+          AQAAAACAAAAMAAAAFAAAAA==eNqzD9ziIL+lQmCLhdMWAB13BMI=
+          <InformationKey name="L2_NORM_RANGE" location="vtkDataArray" length="2">
+            <Value index="0">
+              193.53810994
+            </Value>
+            <Value index="1">
+              216.92394981
+            </Value>
+          </InformationKey>
+        </DataArray>
+        <DataArray type="Float32" Name="TotalFiberSimilarity" format="binary" RangeMin="1287124.875" RangeMax="1622388.125">
+          AQAAAACAAAAQAAAAGQAAAA==eNpbyH3M8+j3FZ7L5eZ6lpTM9wQARiAH5A==
+        </DataArray>
+        <DataArray type="Float32" Name="MeasuredFiberSimilarity" format="binary" RangeMin="1127.193115234375" RangeMax="1389.1177978515625">
+          AQAAAACAAAAQAAAAGQAAAA==eNo7uniti0Rwn8v6u7Nc9J71uAAARLEH5Q==
+        </DataArray>
+        <DataArray type="Int64" IdType="1" Name="vtkOriginalCellIds" format="binary" RangeMin="17" RangeMax="175">
+          AQAAAACAAAAgAAAAEwAAAA==eNoTZIAAGShdDqXXQ2kAEcgBVA==
+        </DataArray>
+      </CellData>
+      <Points>
+        <DataArray type="Float32" Name="Points" NumberOfComponents="3" format="binary" RangeMin="31.47181050594579" RangeMax="105.64794964517976">
+          AQAAAACAAAAwCQAAlQgAAA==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
+          <InformationKey name="L2_NORM_RANGE" location="vtkDataArray" length="2">
+            <Value index="0">
+              31.471810506
+            </Value>
+            <Value index="1">
+              105.64794965
+            </Value>
+          </InformationKey>
+        </DataArray>
+      </Points>
+      <Verts>
+        <DataArray type="Int64" Name="connectivity" format="binary" RangeMin="1e+299" RangeMax="-1e+299">
+          AAAAAACAAAAAAAAA
+        </DataArray>
+        <DataArray type="Int64" Name="offsets" format="binary" RangeMin="1e+299" RangeMax="-1e+299">
+          AAAAAACAAAAAAAAA
+        </DataArray>
+      </Verts>
+      <Lines>
+        <DataArray type="Int64" IdType="1" Name="connectivity" format="binary" RangeMin="0" RangeMax="195">
+          AQAAAACAAAAgBgAAWAEAAA==eNotxddCCAAAAMBSCBllZEQSGRnJKlEZIdmUzETIKmSGbBUpIWQTyUhCSGb9mAd3LxcQ8F+guzjIwe7qbu7uEPdwT/dyqHu7j/u6n8Mc7v4e4IEe5AgP9hAP9TBHerhHOMojHe1RjvFoj3Gsx3qcd3qXd7vAe7zX+7zfB1zoIh/0IR92sY/4qI/5uE/4pEt8yqd9xqU+63M+7wu+6Eu+7Csuc7krfNXXXOnrrnK1b7jGNz3eExzniZ7kyZ7ieE91gqd5umd4pmc50Ume7WTP8VynONVpnuf5XuCFTvciL/YSZ3ipM73My73CK73Kq73Ga73OWc72eud4gzd6kzd7i7c619uc5+3e4Xzf8m3X+o7v+p7rfN8P/NCP/NhP/NTP/Nz1fuGXbvArN/q13/it37nJ793sD27xR3/yZ7f6i7/6m9v83e3+4Z/+5d/+47/ucKf/ARq1Sqc=
+        </DataArray>
+        <DataArray type="Int64" Name="offsets" format="binary" RangeMin="41" RangeMax="196">
+          AQAAAACAAAAgAAAAEwAAAA==eNrTZICAcCg9GUofgdIAHLgB2A==
+        </DataArray>
+      </Lines>
+      <Strips>
+        <DataArray type="Int64" Name="connectivity" format="binary" RangeMin="1e+299" RangeMax="-1e+299">
+          AAAAAACAAAAAAAAA
+        </DataArray>
+        <DataArray type="Int64" Name="offsets" format="binary" RangeMin="1e+299" RangeMax="-1e+299">
+          AAAAAACAAAAAAAAA
+        </DataArray>
+      </Strips>
+      <Polys>
+        <DataArray type="Int64" Name="connectivity" format="binary" RangeMin="1e+299" RangeMax="-1e+299">
+          AAAAAACAAAAAAAAA
+        </DataArray>
+        <DataArray type="Int64" Name="offsets" format="binary" RangeMin="1e+299" RangeMax="-1e+299">
+          AAAAAACAAAAAAAAA
+        </DataArray>
+      </Polys>
+    </Piece>
+  </PolyData>
+</VTKFile>
