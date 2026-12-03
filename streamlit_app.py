@@ -12,7 +12,6 @@ original project. The PyVista scene is rendered in the browser with stpyvista.
 from __future__ import annotations
 
 import json
-import zipfile
 import multiprocessing as mp
 import sys
 from pathlib import Path
@@ -64,10 +63,6 @@ SUBJECT_DIR_NAMES = {
     "12mo": "ANTS12-0Months3T", "18mo": "ANTS18-0Months3T",
     "2yr": "ANTS2-0Years3T",
 }
-TEMPLATE_URL = (
-    "https://github.com/christian-oreilly/infant_template_paper/"
-    "releases/download/v0.1-alpha/{subject}.zip"
-)
 SCALP_CANDIDATES = (
     "bem/outer_skin.surf", "bem/outer_skin_large.surf", "bem/head.surf",
 )
@@ -151,22 +146,21 @@ def fit_template_to_brain(scalp, electrode_positions, reference_mesh,
     return scalp, {name: transform(pos) for name, pos in electrode_positions.items()}
 
 
-def _find_zip_entry(zf, suffix):
-    for name in zf.namelist():
-        if not name.endswith("/") and (name == suffix or name.endswith("/" + suffix)):
-            return name
-    return None
-
-
-@st.cache_resource(show_spinner="Downloading/loading infant scalp template…")
+@st.cache_resource(show_spinner="Loading local infant scalp template…")
 def load_infant_scalp(template_name: str, subjects_root: str):
-    """Fetch only the scalp and 10-20 montage files needed for the overlay."""
+    """Load scalp and electrode files already present locally; never download."""
     if not MNE_AVAILABLE:
         raise RuntimeError("MNE-Python is required for the scalp/electrode overlay.")
+
     subjects_root = Path(subjects_root)
     subject = SUBJECT_DIR_NAMES[template_name]
     subject_dir = subjects_root / subject
-    subject_dir.mkdir(parents=True, exist_ok=True)
+
+    if not subject_dir.is_dir():
+        raise FileNotFoundError(
+            f"Local MNE template folder not found: {subject_dir}. "
+            "The app is configured for local-only data and will not download it."
+        )
 
     scalp_path = next((subject_dir / s for s in SCALP_CANDIDATES
                        if (subject_dir / s).is_file()), None)
@@ -175,37 +169,17 @@ def load_infant_scalp(template_name: str, subjects_root: str):
     surf_path = next((subject_dir / s for s in MONTAGE_SURF_CANDIDATES
                       if (subject_dir / s).is_file()), None)
 
-    if scalp_path is None or (fif_path is None and surf_path is None):
-        import pooch
-        zip_path = subjects_root / f"{subject}.zip"
-        if not zip_path.is_file():
-            pooch.retrieve(
-                url=TEMPLATE_URL.format(subject=subject),
-                known_hash=None, fname=zip_path.name, path=str(subjects_root),
-                progressbar=True,
-            )
-        with zipfile.ZipFile(zip_path) as zf:
-            for suffix in SCALP_CANDIDATES + MONTAGE_FIF_CANDIDATES + MONTAGE_SURF_CANDIDATES:
-                entry = _find_zip_entry(zf, suffix)
-                if entry:
-                    dest = subject_dir / suffix
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(entry) as src, dest.open("wb") as dst:
-                        dst.write(src.read())
-        for base in ("outer_skin",):
-            large = subject_dir / "bem" / f"{base}_large.surf"
-            standard = subject_dir / "bem" / f"{base}.surf"
-            if large.is_file() and not standard.is_file():
-                large.rename(standard)
-        scalp_path = next((subject_dir / s for s in SCALP_CANDIDATES
-                           if (subject_dir / s).is_file()), None)
-        fif_path = next((subject_dir / s for s in MONTAGE_FIF_CANDIDATES
-                         if (subject_dir / s).is_file()), None)
-        surf_path = next((subject_dir / s for s in MONTAGE_SURF_CANDIDATES
-                          if (subject_dir / s).is_file()), None)
-
     if scalp_path is None:
-        raise FileNotFoundError(f"No scalp surface in {subject_dir}")
+        raise FileNotFoundError(
+            f"No local scalp surface found in {subject_dir}. "
+            f"Expected one of: {', '.join(SCALP_CANDIDATES)}"
+        )
+    if fif_path is None and surf_path is None:
+        raise FileNotFoundError(
+            f"No local 10-20 electrode montage found in {subject_dir}. "
+            f"Expected one of: {', '.join(MONTAGE_FIF_CANDIDATES + MONTAGE_SURF_CANDIDATES)}"
+        )
+
     vertices, faces = mne.read_surface(str(scalp_path))
     faces_pv = np.column_stack((np.full(len(faces), 3), faces)).ravel()
     scalp = pv.PolyData(vertices, faces_pv)
@@ -217,13 +191,11 @@ def load_infant_scalp(template_name: str, subjects_root: str):
         positions = montage.get_positions()["ch_pos"]
         raw_positions = {n: np.asarray(positions[n], float) * 1000
                          for n in names if n in positions}
-    elif surf_path:
+    else:
         verts, _ = mne.read_surface(str(surf_path))
         if len(verts) < len(names):
             raise ValueError(f"{surf_path} has only {len(verts)} vertices.")
         raw_positions = {n: np.asarray(verts[i], float) for i, n in enumerate(names)}
-    else:
-        raise FileNotFoundError(f"No 10-20 montage in {subject_dir}")
 
     electrode_positions = {
         name: np.asarray(scalp.points[scalp.find_closest_point(pos)], float)
@@ -445,7 +417,7 @@ def main():
         rendering = st.selectbox("Rendering", ["Smooth", "Flat", "Wireframe"])
         st.divider()
         show_axes = st.checkbox("Show 3D axes", value=False)
-        show_scalp = st.checkbox("Show scalp + electrodes", value=True)
+        show_scalp = st.checkbox("Show scalp + electrodes", value=False)
         show_tracts = st.checkbox("Show tractography", value=False)
         camera_view = st.radio("Camera", ["3D", "Axial", "Coronal", "Sagittal"],
                                horizontal=False)
@@ -458,15 +430,18 @@ def main():
     if render_button or st.session_state.get("scene_signature") != signature:
         st.session_state["scene_signature"] = signature
         try:
-            with st.spinner("Preparing 3D scene…"):
+            # Keep the default path lightweight: only the selected outer-cortex
+            # mesh is loaded unless the user explicitly enables an overlay.
+            with st.spinner("Loading outer-cortex mesh…"):
                 plotter, notes = build_scene(
                     atlas, age, hemisphere, surface_label, rendering,
                     show_axes, show_scalp, show_tracts, camera_view,
                 )
-                try:
+            try:
+                with st.spinner("Sending 3D scene to the browser…"):
                     stpyvista(plotter, key="infant-brain-view")
-                finally:
-                    plotter.close()
+            finally:
+                plotter.close()
             st.caption(
                 f"Requested age: {requested_age} mo · Displayed atlas age: {age} mo · "
                 f"Hemisphere: {hemisphere} · Surface: {surface_label} · "
@@ -483,8 +458,8 @@ def main():
         st.markdown(
             "- Cortical surfaces are read from the paths in `atlas.json`.\n"
             "- Smooth, flat and wireframe rendering are supported.\n"
-            "- Optional scalp/electrode coordinates are loaded from the infant "
-            "MNE templates and fitted to the selected brain geometry.\n"
+            "- Optional scalp/electrode coordinates are loaded only from local files "
+            "in mne_templates/; the app never downloads template data.\n"
             "- Optional tractography reads prepared `tract_atlases/cluster_*.vtp` "
             "files and colors fibers by local direction (RGB = X/Y/Z).\n"
             "- Qt-only dialogs, Qt timers, EEG trace widgets, and helper-module "
