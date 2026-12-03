@@ -1,5 +1,6 @@
 # Runtime dependencies for the Infant Brain 3D Visualizer
 numpy
+stpyvista
 pyvista
 pyvistaqt
 vtk
