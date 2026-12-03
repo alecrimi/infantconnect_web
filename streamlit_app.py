@@ -1,88 +1,66 @@
 """
-Infant Brain 3D Visualizer — Streamlit edition.
+Infant Brain 3D Visualizer — Streamlit + browser-native Plotly renderer.
 
 Run from the folder containing atlas.json:
-    pip install -r requirements-streamlit.txt
-    streamlit run infant_brain_streamlit.py
+    pip install -r requirements.txt
+    streamlit run streamlit_app.py
 
-This is a Streamlit-native replacement for the PySide6/pyvistaqt UI.
-It deliberately does not import the companion Qt/helper modules from the
-original project. The PyVista scene is rendered in the browser with stpyvista.
+Only the Outer Cortex surfaces referenced by atlas.json are loaded.
+The 3D scene is rendered in the user's browser by Plotly/WebGL. This app
+does not use stpyvista, Trame, an off-screen VTK render window, or downloads.
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
+import plotly.graph_objects as go
 import streamlit as st
 import pyvista as pv
-
-# MNE is only needed for the optional scalp/electrode overlay.
-try:
-    import mne
-    MNE_AVAILABLE = True
-except Exception:
-    mne = None
-    MNE_AVAILABLE = False
-
-try:
-    from stpyvista import stpyvista
-    STPYVISTA_AVAILABLE = True
-except Exception:
-    stpyvista = None
-    STPYVISTA_AVAILABLE = False
 
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = ROOT / "atlas.json"
-TRACT_DIR = ROOT / "tract_atlases"
-MNE_SUBJECTS_DIR = ROOT / "mne_templates"
 DISPLAY_MAX_AGE_MONTHS = 72
-
-INFANT_SCALP_TEMPLATES = {
-    "0mo": 0, "3mo": 3, "6mo": 6, "9mo": 9,
-    "12mo": 12, "18mo": 18, "2yr": 24,
-}
-SUBJECT_DIR_NAMES = {
-    "0mo": "ANTS0-0Months3T", "3mo": "ANTS3-0Months3T",
-    "6mo": "ANTS6-0Months3T", "9mo": "ANTS9-0Months3T",
-    "12mo": "ANTS12-0Months3T", "18mo": "ANTS18-0Months3T",
-    "2yr": "ANTS2-0Years3T",
-}
-SCALP_CANDIDATES = (
-    "bem/outer_skin.surf", "bem/outer_skin_large.surf", "bem/head.surf",
-)
-MONTAGE_FIF_CANDIDATES = ("montages/10-20-montage.fif",)
-MONTAGE_SURF_CANDIDATES = ("surf/10-20-montage.surf",)
-SURFACE_TYPES = {"Outer cortex": "outer"}
-
-
-def load_atlas() -> dict:
-    if not MANIFEST.is_file():
-        raise FileNotFoundError(
-            f"Cannot find {MANIFEST.name} in {ROOT}. "
-            "Place atlas.json and the mesh files beside this app."
-        )
-    with MANIFEST.open("r", encoding="utf-8") as f:
-        atlas = json.load(f)
-    if not isinstance(atlas, dict):
-        raise ValueError("atlas.json must contain a JSON object.")
-    return atlas
+SURFACE_KEY = "outer"
+MAX_RENDER_FACES = 250_000
+MAX_WIREFRAME_EDGES = 80_000
 
 
 @st.cache_data(show_spinner=False)
-def available_ages_from_manifest(manifest_text: str) -> list[int]:
-    atlas = json.loads(manifest_text)
-    return sorted(
-        int(age) for age, entry in atlas.items()
-        if any(entry.get(h, {}).get("outer") for h in ("left", "right"))
-    )
+def read_manifest(manifest_path: str, modified_time: float) -> tuple[str, list[int]]:
+    """Read the local atlas manifest and return its text and usable ages."""
+    path = Path(manifest_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Cannot find {path.name} in {path.parent}. "
+            "Place atlas.json and its referenced mesh files beside this app."
+        )
+    text = path.read_text(encoding="utf-8")
+    atlas = json.loads(text)
+    if not isinstance(atlas, dict):
+        raise ValueError("atlas.json must contain a JSON object.")
+
+    ages = []
+    for age, entry in atlas.items():
+        if not isinstance(entry, dict):
+            continue
+        hemispheres = [
+            entry.get("left", {}).get(SURFACE_KEY),
+            entry.get("right", {}).get(SURFACE_KEY),
+        ]
+        if any(hemispheres):
+            try:
+                ages.append(int(age))
+            except (TypeError, ValueError):
+                continue
+    return text, sorted(set(ages))
 
 
-@st.cache_resource(show_spinner="Loading cortical mesh…")
-def load_surface_cached(path_string: str):
+@st.cache_resource(show_spinner="Loading Outer Cortex mesh…")
+def load_surface_cached(path_string: str, modified_time: float):
+    """Read mesh geometry only; no rendering window is created."""
     path = Path(path_string)
     if not path.is_file():
         raise FileNotFoundError(f"Mesh not found: {path}")
@@ -91,367 +69,313 @@ def load_surface_cached(path_string: str):
         mesh = mesh.extract_surface()
     if mesh.n_points == 0 or mesh.n_cells == 0:
         raise ValueError(f"Empty surface mesh: {path}")
-    return mesh
+    return mesh.triangulate()
+
+
+def get_mesh(atlas: dict, age: int, hemi: str):
+    entry = atlas.get(str(age), {}).get(hemi, {})
+    relative_path = entry.get(SURFACE_KEY)
+    if not relative_path:
+        return None
+
+    path = (ROOT / relative_path).resolve()
+    root = ROOT.resolve()
+    if path != root and root not in path.parents:
+        raise ValueError(f"Atlas mesh path escapes project directory: {relative_path}")
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Mesh referenced by atlas.json was not found: {relative_path}"
+        )
+    return load_surface_cached(str(path), path.stat().st_mtime)
 
 
 def nearest_age(ages: list[int], requested: int) -> int:
-    return min(ages, key=lambda a: abs(a - requested))
+    return min(ages, key=lambda age: abs(age - requested))
 
 
-def get_mesh(atlas: dict, age: int, hemi: str, surface_type: str):
-    entry = atlas.get(str(age), {}).get(hemi, {})
-    relative_path = entry.get(surface_type)
-    if not relative_path:
-        return None
-    path = (ROOT / relative_path).resolve()
-    # Protect against accidentally pointing outside the project directory.
-    if ROOT.resolve() not in path.parents and path != ROOT.resolve():
-        raise ValueError(f"Atlas mesh path escapes project directory: {relative_path}")
-    return load_surface_cached(str(path))
-
-
-def fit_template_to_brain(scalp, electrode_positions, reference_mesh,
-                          margin=(1.12, 1.10), clearance=0.03):
-    scalp = scalp.copy()
-    if not electrode_positions:
-        raise ValueError("No electrode coordinates were found in the template.")
-    E = np.vstack(list(electrode_positions.values()))
-    e_lo, e_hi = E.min(axis=0), E.max(axis=0)
-    b = np.asarray(reference_mesh.bounds)
-    b_lo, b_hi = b[[0, 2, 4]], b[[1, 3, 5]]
-    ex = max(e_hi[0] - e_lo[0], 1e-6)
-    ey = max(e_hi[1] - e_lo[1], 1e-6)
-    sx = margin[0] * (b_hi[0] - b_lo[0]) / ex
-    sy = margin[1] * (b_hi[1] - b_lo[1]) / ey
-    scale = np.array([sx, sy, 0.5 * (sx + sy)])
-    src = np.array([(e_lo[0] + e_hi[0]) / 2,
-                    (e_lo[1] + e_hi[1]) / 2, e_hi[2]])
-    dst = np.array([(b_lo[0] + b_hi[0]) / 2,
-                    (b_lo[1] + b_hi[1]) / 2,
-                    b_hi[2] + clearance * (b_hi[2] - b_lo[2])])
-    transform = lambda p: (np.asarray(p, dtype=float) - src) * scale + dst
-    scalp.points = transform(scalp.points)
-    return scalp, {name: transform(pos) for name, pos in electrode_positions.items()}
-
-
-@st.cache_resource(show_spinner="Loading local infant scalp template…")
-def load_infant_scalp(template_name: str, subjects_root: str):
-    """Load scalp and electrode files already present locally; never download."""
-    if not MNE_AVAILABLE:
-        raise RuntimeError("MNE-Python is required for the scalp/electrode overlay.")
-
-    subjects_root = Path(subjects_root)
-    subject = SUBJECT_DIR_NAMES[template_name]
-    subject_dir = subjects_root / subject
-
-    if not subject_dir.is_dir():
-        raise FileNotFoundError(
-            f"Local MNE template folder not found: {subject_dir}. "
-            "The app is configured for local-only data and will not download it."
-        )
-
-    scalp_path = next((subject_dir / s for s in SCALP_CANDIDATES
-                       if (subject_dir / s).is_file()), None)
-    fif_path = next((subject_dir / s for s in MONTAGE_FIF_CANDIDATES
-                     if (subject_dir / s).is_file()), None)
-    surf_path = next((subject_dir / s for s in MONTAGE_SURF_CANDIDATES
-                      if (subject_dir / s).is_file()), None)
-
-    if scalp_path is None:
-        raise FileNotFoundError(
-            f"No local scalp surface found in {subject_dir}. "
-            f"Expected one of: {', '.join(SCALP_CANDIDATES)}"
-        )
-    if fif_path is None and surf_path is None:
-        raise FileNotFoundError(
-            f"No local 10-20 electrode montage found in {subject_dir}. "
-            f"Expected one of: {', '.join(MONTAGE_FIF_CANDIDATES + MONTAGE_SURF_CANDIDATES)}"
-        )
-
-    vertices, faces = mne.read_surface(str(scalp_path))
-    faces_pv = np.column_stack((np.full(len(faces), 3), faces)).ravel()
-    scalp = pv.PolyData(vertices, faces_pv)
-
-    names = "Fz Cz Pz Oz Fp1 Fp2 F3 F4 F7 F8 C3 C4 T7 T8 P3 P4 P7 P8 O1 O2".split()
-    if fif_path:
-        montage = mne.channels.read_dig_fif(str(fif_path), verbose="error")
-        montage.rename_channels({f"EEG{i:03d}": name for i, name in enumerate(names, 1)})
-        positions = montage.get_positions()["ch_pos"]
-        raw_positions = {n: np.asarray(positions[n], float) * 1000
-                         for n in names if n in positions}
-    else:
-        verts, _ = mne.read_surface(str(surf_path))
-        if len(verts) < len(names):
-            raise ValueError(f"{surf_path} has only {len(verts)} vertices.")
-        raw_positions = {n: np.asarray(verts[i], float) for i, n in enumerate(names)}
-
-    electrode_positions = {
-        name: np.asarray(scalp.points[scalp.find_closest_point(pos)], float)
-        for name, pos in raw_positions.items()
-    }
-    return scalp, electrode_positions
-
-
-def fit_tracts_to_brain(tracts, reference_mesh, margin=0.95):
-    tracts = tracts.copy()
-    b = np.asarray(reference_mesh.bounds)
-    b_lo, b_hi = b[[0, 2, 4]], b[[1, 3, 5]]
-    b_size, b_center = b_hi - b_lo, (b_lo + b_hi) / 2
-    t = np.asarray(tracts.bounds)
-    t_lo, t_hi = t[[0, 2, 4]], t[[1, 3, 5]]
-    t_size = np.maximum(t_hi - t_lo, 1e-6)
-    t_center = (t_lo + t_hi) / 2
-    tracts.points = (tracts.points - t_center) * (b_size / t_size) * margin + b_center
-    return tracts
-
-
-def add_direction_colors(tracts):
-    """RGB convention: red L-R, green A-P, blue S-I."""
-    pts = np.asarray(tracts.points, dtype=float)
-    tang = np.zeros_like(pts)
-    for cid in range(tracts.n_cells):
-        ids = np.asarray(tracts.get_cell(cid).point_ids, dtype=np.int64)
-        if len(ids) < 2:
-            continue
-        p = pts[ids]
-        t = np.empty_like(p)
-        t[1:-1] = p[2:] - p[:-2]
-        t[0], t[-1] = p[1] - p[0], p[-1] - p[-2]
-        tang[ids] = t
-    norm = np.linalg.norm(tang, axis=1, keepdims=True)
-    norm[norm < 1e-12] = 1.0
-    tracts["direction_rgb"] = (np.abs(tang / norm) * 255).astype(np.uint8)
-    return tracts
-
-
-@st.cache_resource(show_spinner="Loading tractography atlas…")
-def load_tracts_cached(directory: str, target_fibers: int = 2000):
-    files = sorted(Path(directory).glob("cluster_*.vtp"))
-    if not files:
-        raise FileNotFoundError(
-            f"No cluster_*.vtp files found in {directory}. "
-            "Put the prepared tract atlas in tract_atlases/."
-        )
-    parts = []
-    for i, path in enumerate(files):
+def prepare_mesh(mesh):
+    """Return points and triangle indices, reducing very large meshes if needed."""
+    work = mesh
+    if work.n_cells > MAX_RENDER_FACES:
+        reduction = 1.0 - (MAX_RENDER_FACES / float(work.n_cells))
         try:
-            mesh = pv.read(str(path))
-            if mesh.n_points:
-                mesh.cell_data["cluster_id"] = np.full(mesh.n_cells, i, dtype=np.int32)
-                parts.append(mesh)
+            work = work.decimate_pro(
+                reduction,
+                preserve_topology=True,
+                boundary_vertex_deletion=False,
+            )
         except Exception:
-            continue
-    if not parts:
-        raise RuntimeError("All tractography cluster files failed to load.")
-    merged = parts[0]
-    for i in range(1, len(parts), 100):
-        merged = pv.merge([merged] + parts[i:i + 100], merge_points=False)
-    if merged.n_cells > target_fibers:
-        stride = max(1, merged.n_cells // target_fibers)
-        merged = merged.extract_cells(list(range(0, merged.n_cells, stride)))
-    return merged
+            # Keep the original geometry if this VTK build cannot decimate.
+            work = mesh
+
+    work = work.triangulate()
+    points = np.asarray(work.points, dtype=np.float32)
+    raw_faces = np.asarray(work.faces, dtype=np.int64)
+    if raw_faces.size == 0:
+        raise ValueError("The selected cortical mesh contains no polygon faces.")
+    faces = raw_faces.reshape(-1, 4)
+    if not np.all(faces[:, 0] == 3):
+        raise ValueError("Could not convert the cortical mesh to triangles.")
+    return points, faces[:, 1:4]
 
 
-def build_scene(atlas, age, hemisphere, surface_label, rendering,
-                show_axes, show_scalp, show_tracts, camera_view):
-    surface_type = SURFACE_TYPES[surface_label]
-    hemis = ["left", "right"] if hemisphere == "Both" else [hemisphere.lower()]
-    plotter = pv.Plotter(
-        off_screen=True, window_size=(1200, 850), lighting="light kit"
+def add_wireframe(fig, points: np.ndarray, triangles: np.ndarray, name: str):
+    """Add a bounded number of unique triangle edges as browser-rendered lines."""
+    edges = np.concatenate(
+        (triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]),
+        axis=0,
     )
-    plotter.set_background("#202833")
-    plotter.add_light(pv.Light(position=(1.0, 1.5, 2.0),
-                               focal_point=(0, 0, 0), intensity=0.75))
-    plotter.add_light(pv.Light(position=(-1.5, 0.5, 0.8),
-                               focal_point=(0, 0, 0), color=(0.78, 0.84, 1.0),
-                               intensity=0.30))
+    edges.sort(axis=1)
+    edges = np.unique(edges, axis=0)
+    if len(edges) > MAX_WIREFRAME_EDGES:
+        take = np.linspace(
+            0, len(edges) - 1, MAX_WIREFRAME_EDGES, dtype=np.int64
+        )
+        edges = edges[take]
 
-    displayed = []
+    # Plotly uses None separators to draw independent edge segments.
+    x = np.empty(len(edges) * 3, dtype=np.float32)
+    y = np.empty(len(edges) * 3, dtype=np.float32)
+    z = np.empty(len(edges) * 3, dtype=np.float32)
+    x[0::3], x[1::3], x[2::3] = points[edges[:, 0], 0], points[edges[:, 1], 0], np.nan
+    y[0::3], y[1::3], y[2::3] = points[edges[:, 0], 1], points[edges[:, 1], 1], np.nan
+    z[0::3], z[1::3], z[2::3] = points[edges[:, 0], 2], points[edges[:, 1], 2], np.nan
+
+    fig.add_trace(
+        go.Scatter3d(
+            x=x, y=y, z=z,
+            mode="lines",
+            line=dict(color="#D5E0EA", width=1),
+            name=f"{name} wireframe",
+            hoverinfo="skip",
+        )
+    )
+
+
+def add_cortex_trace(fig, mesh, name: str, rendering: str, color: str):
+    points, triangles = prepare_mesh(mesh)
+
+    fig.add_trace(
+        go.Mesh3d(
+            x=points[:, 0],
+            y=points[:, 1],
+            z=points[:, 2],
+            i=triangles[:, 0],
+            j=triangles[:, 1],
+            k=triangles[:, 2],
+            color=color,
+            name=name,
+            opacity=1.0,
+            flatshading=(rendering == "Flat"),
+            lighting=dict(
+                ambient=0.35 if rendering == "Flat" else 0.25,
+                diffuse=0.75,
+                specular=0.18,
+                roughness=0.65,
+                fresnel=0.08,
+            ),
+            lightposition=dict(x=1000, y=1500, z=2000),
+            hovertemplate=f"{name}<extra></extra>",
+        )
+    )
+    if rendering == "Wireframe":
+        add_wireframe(fig, points, triangles, name)
+
+
+def camera_for_view(view: str) -> dict:
+    cameras = {
+        "3D": dict(eye=dict(x=1.6, y=1.6, z=1.25), up=dict(x=0, y=0, z=1)),
+        "Axial": dict(eye=dict(x=0, y=0, z=2.5), up=dict(x=0, y=1, z=0)),
+        "Coronal": dict(eye=dict(x=0, y=2.5, z=0), up=dict(x=0, y=0, z=1)),
+        "Sagittal": dict(eye=dict(x=2.5, y=0, z=0), up=dict(x=0, y=0, z=1)),
+    }
+    return cameras[view]
+
+
+def build_figure(
+    atlas: dict,
+    age: int,
+    hemisphere: str,
+    rendering: str,
+    show_axes: bool,
+    camera_view: str,
+):
+    hemis = ["left", "right"] if hemisphere == "Both" else [hemisphere.lower()]
+    fig = go.Figure()
+    loaded = []
+
     for hemi in hemis:
-        mesh = get_mesh(atlas, age, hemi, surface_type)
+        mesh = get_mesh(atlas, age, hemi)
         if mesh is None:
             continue
-        mesh = mesh.copy()
-        displayed.append(mesh)
-        if rendering == "Wireframe":
-            try:
-                wire = mesh.decimate(0.99, volume_preservation=True)
-                if not wire.n_points or not wire.n_cells:
-                    wire = mesh
-            except Exception:
-                wire = mesh
-            plotter.add_mesh(wire, style="wireframe", color="#C8D4DF",
-                             line_width=1.0, lighting=False)
-        elif rendering == "Flat":
-            plotter.add_mesh(mesh, color="#9DBBD2", smooth_shading=False,
-                             lighting=True, ambient=0.22, diffuse=0.78,
-                             specular=0.12, specular_power=18)
-        else:
-            plotter.add_mesh(mesh, color="#9DBBD2", smooth_shading=True,
-                             lighting=True, ambient=0.20, diffuse=0.78,
-                             specular=0.24, specular_power=28)
-
-    if not displayed:
-        plotter.close()
-        raise ValueError(f"No {surface_label.lower()} mesh is available for age {age}.")
-
-    reference_parts = []
-    for hemi in ("left", "right"):
-        m = get_mesh(atlas, age, hemi, "outer")
-        if m is not None:
-            reference_parts.append(m)
-    reference = (reference_parts[0] if len(reference_parts) == 1
-                 else pv.merge(reference_parts)) if reference_parts else None
-
-    overlay_note = []
-    if show_tracts:
-        tract_mesh = load_tracts_cached(str(TRACT_DIR))
-        if reference is not None:
-            tract_mesh = fit_tracts_to_brain(tract_mesh, reference)
-        tract_mesh = add_direction_colors(tract_mesh)
-        plotter.add_mesh(tract_mesh, scalars="direction_rgb", rgb=True,
-                         show_scalar_bar=False, line_width=2.2, opacity=0.88,
-                         render_lines_as_tubes=False, lighting=False)
-        overlay_note.append("tractography")
-
-    if show_scalp and reference is not None:
-        template_name = min(INFANT_SCALP_TEMPLATES,
-                            key=lambda k: abs(INFANT_SCALP_TEMPLATES[k] - age))
-        scalp_template, electrode_template = load_infant_scalp(
-            template_name, str(MNE_SUBJECTS_DIR)
+        loaded.append(hemi)
+        label = "Left cortex" if hemi == "left" else "Right cortex"
+        add_cortex_trace(
+            fig,
+            mesh,
+            label,
+            rendering,
+            "#9DBBD2" if hemi == "left" else "#B5C9D8",
         )
-        scalp_fit, electrodes_fit = fit_template_to_brain(
-            scalp_template, electrode_template, reference
+
+    if not loaded:
+        raise ValueError(
+            f"No Outer Cortex mesh is listed in atlas.json for age {age} "
+            f"and hemisphere {hemisphere}."
         )
-        plotter.add_mesh(scalp_fit, color="#E8C9A8", opacity=0.30,
-                         smooth_shading=True, lighting=True)
-        if electrodes_fit:
-            names = list(electrodes_fit)
-            pts = np.vstack([electrodes_fit[n] for n in names])
-            center = np.asarray(scalp_fit.center, dtype=float)
-            radial = pts - center
-            rn = np.linalg.norm(radial, axis=1, keepdims=True)
-            rn[rn < 1e-12] = 1.0
-            scale = np.linalg.norm(np.asarray(scalp_fit.bounds)[[1, 3, 5]]
-                                   - np.asarray(scalp_fit.bounds)[[0, 2, 4]])
-            pts = pts + 0.025 * scale * radial / rn
-            radius = max(scale * 0.022, 0.004)
-            spheres = [pv.Sphere(radius=radius, center=tuple(p),
-                                 theta_resolution=12, phi_resolution=12) for p in pts]
-            markers = pv.merge(spheres)
-            plotter.add_mesh(markers, color="#FF4D00", lighting=False)
-            label_pts = pts + (radial / rn) * radius * 1.5
-            plotter.add_point_labels(label_pts, names, font_size=12,
-                                     text_color="white", shape="rounded_rect",
-                                     fill_shape=True, shape_color="#202833",
-                                     shape_opacity=0.9, show_points=False)
-        overlay_note.append("scalp + 10–20 electrodes")
-    elif show_scalp:
-        overlay_note.append("scalp overlay unavailable: outer surfaces missing")
 
-    if show_axes:
-        plotter.show_bounds(grid="front", location="outer", all_edges=True,
-                            xtitle="X", ytitle="Y", ztitle="Z",
-                            fmt="%.3f", color="gray", font_size=10)
+    axis_config = dict(
+        title="",
+        showbackground=show_axes,
+        backgroundcolor="#202833",
+        showgrid=show_axes,
+        gridcolor="#536170",
+        zeroline=show_axes,
+        showticklabels=show_axes,
+        visible=show_axes,
+    )
 
-    if camera_view == "Axial":
-        plotter.view_xy()
-    elif camera_view == "Coronal":
-        plotter.view_vector((0, 1, 0), viewup=(0, 0, 1))
-    elif camera_view == "Sagittal":
-        plotter.view_yz()
-    plotter.reset_camera()
-    return plotter, overlay_note
+    fig.update_layout(
+        height=760,
+        margin=dict(l=0, r=0, t=10, b=0),
+        paper_bgcolor="#202833",
+        scene=dict(
+            bgcolor="#202833",
+            xaxis=dict(axis_config, title="X"),
+            yaxis=dict(axis_config, title="Y"),
+            zaxis=dict(axis_config, title="Z"),
+            aspectmode="data",
+            camera=camera_for_view(camera_view),
+        ),
+        legend=dict(
+            font=dict(color="#E7EDF3"),
+            bgcolor="rgba(32,40,51,0.65)",
+        ),
+        font=dict(color="#E7EDF3"),
+    )
+    return fig, loaded
 
 
 def main():
-    st.set_page_config(page_title="Infant Brain 3D Visualizer",
-                       page_icon="🧠", layout="wide")
+    st.set_page_config(
+        page_title="Infant Brain 3D Visualizer",
+        page_icon="🧠",
+        layout="wide",
+    )
     st.title("🧠 Infant Brain 3D Visualizer")
-    st.caption("Interactive cortical surface viewer powered by PyVista.")
-
-    if not STPYVISTA_AVAILABLE:
-        st.error("The browser-based PyVista renderer is not installed.")
-        st.code("pip install stpyvista")
-        st.stop()
+    st.caption(
+        "Interactive Outer Cortex viewer. The scene is rendered in your browser "
+        "using WebGL; no Trame or server-side graphics window is used."
+    )
 
     try:
-        atlas = load_atlas()
-        manifest_text = MANIFEST.read_text(encoding="utf-8")
-        ages = available_ages_from_manifest(manifest_text)
+        manifest_mtime = MANIFEST.stat().st_mtime if MANIFEST.exists() else 0.0
+        manifest_text, ages = read_manifest(str(MANIFEST), manifest_mtime)
+        atlas = json.loads(manifest_text)
         if not ages:
-            st.error("No usable outer cortical surfaces were found in atlas.json.")
+            st.error("No Outer Cortex surfaces were found in atlas.json.")
             st.stop()
     except Exception as exc:
         st.error(f"Atlas initialization failed: {type(exc).__name__}: {exc}")
-        st.info("The app expects atlas.json and the mesh paths referenced by it.")
+        st.info(
+            "The app expects atlas.json and the local mesh files referenced by it."
+        )
         st.stop()
 
     initial_age = nearest_age(ages, 12)
     with st.sidebar:
         st.header("Display controls")
+        slider_max = max(max(ages), DISPLAY_MAX_AGE_MONTHS)
         requested_age = st.slider(
-            "Age (months)", min_value=min(ages),
-            max_value=max(max(ages), DISPLAY_MAX_AGE_MONTHS),
-            value=initial_age, step=1,
+            "Age (months)",
+            min_value=min(ages),
+            max_value=slider_max,
+            value=initial_age,
+            step=1,
         )
         age = nearest_age(ages, requested_age)
         if age != requested_age:
             st.caption(f"Showing nearest available atlas age: **{age} months**")
+
         hemisphere = st.selectbox("Hemisphere", ["Both", "Left", "Right"])
-        # Only the outer cortical surface is supported/displayed.
-        surface_label = "Outer cortex"
-        st.caption("Surface: Outer cortex only")
+        st.caption("Surface: Outer Cortex only")
         rendering = st.selectbox("Rendering", ["Smooth", "Flat", "Wireframe"])
         st.divider()
         show_axes = st.checkbox("Show 3D axes", value=False)
-        show_scalp = st.checkbox("Show scalp + electrodes", value=False)
-        show_tracts = st.checkbox("Show tractography", value=False)
-        camera_view = st.radio("Camera", ["3D", "Axial", "Coronal", "Sagittal"],
-                               horizontal=False)
-        render_button = st.button("Update 3D view", type="primary", use_container_width=True)
+        camera_view = st.radio(
+            "Camera",
+            ["3D", "Axial", "Coronal", "Sagittal"],
+            index=0,
+        )
+        st.button(
+            "Reset camera",
+            use_container_width=True,
+            on_click=lambda: st.session_state.update(
+                {"camera_reset_token": st.session_state.get("camera_reset_token", 0) + 1}
+            ),
+        )
 
-    # Streamlit reruns the script when controls change; the button remains useful
-    # for deployments where expensive mesh/tract loading should be user-triggered.
-    signature = (requested_age, hemisphere, surface_label, rendering,
-                 show_axes, show_scalp, show_tracts, camera_view)
-    if render_button or st.session_state.get("scene_signature") != signature:
+    signature = (
+        requested_age,
+        hemisphere,
+        rendering,
+        show_axes,
+        camera_view,
+        st.session_state.get("camera_reset_token", 0),
+    )
+    if st.session_state.get("scene_signature") != signature:
         st.session_state["scene_signature"] = signature
         try:
-            # Keep the default path lightweight: only the selected outer-cortex
-            # mesh is loaded unless the user explicitly enables an overlay.
-            with st.spinner("Loading outer-cortex mesh…"):
-                plotter, notes = build_scene(
-                    atlas, age, hemisphere, surface_label, rendering,
-                    show_axes, show_scalp, show_tracts, camera_view,
+            with st.spinner("Preparing Outer Cortex geometry…"):
+                figure, loaded = build_figure(
+                    atlas, age, hemisphere, rendering, show_axes, camera_view
                 )
-            try:
-                with st.spinner("Exporting interactive 3D scene… (Panel backend)"):
-                    stpyvista(plotter, backend="panel", key="infant-brain-view")
-            finally:
-                plotter.close()
+            st.plotly_chart(
+                figure,
+                use_container_width=True,
+                config={
+                    "displaylogo": False,
+                    "scrollZoom": True,
+                    "responsive": True,
+                    "toImageButtonOptions": {
+                        "format": "png",
+                        "filename": f"infant_outer_cortex_{age}mo",
+                    },
+                },
+                key="infant-outer-cortex-view",
+            )
             st.caption(
                 f"Requested age: {requested_age} mo · Displayed atlas age: {age} mo · "
-                f"Hemisphere: {hemisphere} · Surface: {surface_label} · "
-                f"Rendering: {rendering}"
-                + (f" · Overlays: {', '.join(notes)}" if notes else "")
+                f"Hemisphere: {hemisphere} · Surface: Outer Cortex · "
+                f"Rendering: {rendering} · Loaded: {', '.join(loaded)}"
             )
         except Exception as exc:
-            st.error(f"3D rendering failed: {type(exc).__name__}: {exc}")
+            st.error(f"3D visualization failed: {type(exc).__name__}: {exc}")
             st.exception(exc)
     else:
-        st.info("Change a control or press **Update 3D view** to render the brain.")
+        # Keep the chart visible on ordinary reruns when the controls did not change.
+        try:
+            figure, loaded = build_figure(
+                atlas, age, hemisphere, rendering, show_axes, camera_view
+            )
+            st.plotly_chart(
+                figure,
+                use_container_width=True,
+                config={"displaylogo": False, "scrollZoom": True, "responsive": True},
+                key="infant-outer-cortex-view",
+            )
+        except Exception as exc:
+            st.error(f"3D visualization failed: {type(exc).__name__}: {exc}")
 
-    with st.expander("Data and feature notes"):
+    with st.expander("Data and rendering notes"):
         st.markdown(
-            "- Cortical surfaces are read from the paths in `atlas.json`.\n"
-            "- Smooth, flat and wireframe rendering are supported.\n"
-            "- Optional scalp/electrode coordinates are loaded only from local files "
-            "in mne_templates/; the app never downloads template data.\n"
-            "- Optional tractography reads prepared `tract_atlases/cluster_*.vtp` "
-            "files and colors fibers by local direction (RGB = X/Y/Z).\n"
-            "- Qt-only dialogs, Qt timers, EEG trace widgets, and helper-module "
-            "workflows have intentionally not been imported into this app."
+            "- Only the `outer` mesh entry for the selected age and hemisphere "
+            "is read from `atlas.json`.\n"
+            "- Mesh paths are resolved relative to this app file and must already "
+            "exist in the GitHub repository.\n"
+            "- The app does not download atlas, scalp, electrode, or tractography data.\n"
+            "- Plotly renders the geometry in the browser with WebGL; `stpyvista`, "
+            "Trame, and off-screen VTK rendering are not used."
         )
 
 
