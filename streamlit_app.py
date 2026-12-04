@@ -467,9 +467,9 @@ def pick_scalp_template(requested_age):
 
 @st.cache_resource(show_spinner="Loading tractography (first use) ...")
 def load_tracts():
-    ensure_tract_atlas_ready = _sibling("tract_setup").ensure_tract_atlas_ready
-    if not ensure_tract_atlas_ready(None):
-        raise RuntimeError("Tractography atlas setup was not completed.")
+    #ensure_tract_atlas_ready = _sibling("tract_setup").ensure_tract_atlas_ready
+    #if not ensure_tract_atlas_ready(None):
+        #raise RuntimeError("Tractography atlas setup was not completed.")
 
     files = sorted(TRACT_DIR.glob("cluster_*.vtp"))
     if not files:
