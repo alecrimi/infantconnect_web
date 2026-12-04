@@ -1585,7 +1585,7 @@ if loreta_clicked:
         if _tn is None:
             raise ValueError("No overlay template available.")
         with st.status("Running LORETA ...", expanded=True) as _status:
-            _ctx = compute_loreta(_age, _tn, _log=_status.write)
+            _ctx = compute_loreta(_age, _tn) #_ctx = compute_loreta(_age, _tn, _log=_status.write)
             _status.update(label="LORETA complete", state="complete", expanded=False)
     except Exception as exc:
         traceback.print_exc()
