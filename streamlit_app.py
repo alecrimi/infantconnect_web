@@ -37,7 +37,7 @@ import multiprocessing
 # stpyvista needs "fork"; Python 3.14 defaults to "forkserver" on Linux
 multiprocessing.set_start_method("fork", force=True)
 
-st.set_page_config(page_title="Infant Brain 3D Visualizer", layout="wide")
+st.set_page_config(page_title="Infant Brain 3D Visualizer", page_icon="🧠",layout="wide")
 
 
 def _sibling(name):
