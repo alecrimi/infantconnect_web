@@ -1075,7 +1075,8 @@ def _b64(arr, dtype):
 
 def polyline_ids(mesh):
     """Point-id arrays, one per polyline cell of a PolyData."""
-    lines = np.asarray(mesh.lines)
+    # extract_cells() returns an UnstructuredGrid (.cells); a PolyData has .lines.
+    lines = np.asarray(mesh.lines if isinstance(mesh, pv.PolyData) else mesh.cells)
     out, i = [], 0
     while i < len(lines):
         n = int(lines[i])
