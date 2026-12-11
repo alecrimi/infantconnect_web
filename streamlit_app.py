@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 import urllib.parse
 import urllib.request
@@ -1057,43 +1058,305 @@ class _NullSignal:
         pass
 
 
-class _Flag:
-    """Stand-in for the QCheckBox the animation mixin queries."""
-    def __init__(self, value=True):
-        self.value = value
-
-    def isChecked(self):
-        return self.value
-
-
-ANIM_FRAMES = 90        # frames in the glow loop (~3 s at 30 fps)
-ANIM_WARMUP = 12        # steps skipped so every staggered bundle is already running
-ANIM_WIDTH = 960        # px, frames are downscaled to this width
-ANIM_FPS = 30
+# ---------------------------------------------------- interactive glow (WebGL)
+# stpyvista sends the browser one static scene, so a Python timer cannot animate
+# it. For "Animate glow" the scene is exported as data instead and drawn in the
+# browser with three.js: it can be rotated while the bundles glow. The bundle
+# selection rules are the ones from bundle_animation.py.
+_ba = _sibling("bundle_animation")
+THREE_CDN = "https://cdn.jsdelivr.net/npm/three@0.160.0"
+GLOW_REDUCTION = 0.75        # cortex decimation for the glow view (lighter page)
+GLOW_HEIGHT = VIEW_SIZE[1]
 
 
-def animation_player_html(frames, fps=ANIM_FPS):
-    """Self-contained canvas player for a list of base64 JPEG frames."""
-    data = json.dumps(frames)
-    return f"""
-<div style="font-family:sans-serif;color:#ccc">
-  <canvas id="c" style="width:100%;border-radius:6px;background:#202833"></canvas>
-  <div style="margin-top:4px;font-size:13px">
-    <button id="b" style="padding:2px 10px">Pause</button>
-    <span style="opacity:.7;margin-left:8px">pre-rendered glow loop</span>
-  </div>
-</div>
-<script>
-const F = {data};
-const imgs = F.map(b => {{ const i = new Image(); i.src = 'data:image/jpeg;base64,' + b; return i; }});
-const c = document.getElementById('c'), ctx = c.getContext('2d');
-let k = 0, playing = true;
-imgs[0].onload = () => {{ c.width = imgs[0].naturalWidth; c.height = imgs[0].naturalHeight; draw(); }};
-function draw() {{ if (imgs[k].complete) ctx.drawImage(imgs[k], 0, 0); }}
-setInterval(() => {{ if (playing) {{ k = (k + 1) % imgs.length; draw(); }} }}, {int(1000 / fps)});
-document.getElementById('b').onclick = e => {{ playing = !playing; e.target.textContent = playing ? 'Pause' : 'Play'; }};
-</script>
+def _b64(arr, dtype):
+    return base64.b64encode(np.ascontiguousarray(arr, dtype=dtype).tobytes()).decode("ascii")
+
+
+def polyline_ids(mesh):
+    """Point-id arrays, one per polyline cell of a PolyData."""
+    lines = np.asarray(mesh.lines)
+    out, i = [], 0
+    while i < len(lines):
+        n = int(lines[i])
+        if n >= 2:
+            out.append(lines[i + 1:i + 1 + n])
+        i += n + 1
+    return out
+
+
+def glow_bundle_defs(tract, electrodes, seed=0):
+    """One candidate bundle per sensor: coherent fibers passing near it."""
+    rng = np.random.default_rng(seed)
+    pts_all = np.asarray(tract.points, dtype=float)
+    fibers = [pts_all[ids] for ids in polyline_ids(tract) if len(ids) >= 3]
+    if not fibers or not electrodes:
+        return []
+    all_pts = np.vstack(fibers)
+    cell_of_pt = np.concatenate([np.full(len(p), i, dtype=np.int64) for i, p in enumerate(fibers)])
+    pt_in_cell = np.concatenate([np.arange(len(p), dtype=np.int64) for p in fibers])
+
+    defs = []
+    for name, pos in electrodes.items():
+        order = np.argsort(np.linalg.norm(all_pts - np.asarray(pos, dtype=float), axis=1))
+        seen, cand = set(), []
+        for pi in order:
+            ci = int(cell_of_pt[pi])
+            if ci in seen:
+                continue
+            seen.add(ci)
+            cand.append((ci, int(pt_in_cell[pi])))
+            if len(cand) >= _ba.CANDIDATES:
+                break
+        tangents = []
+        for ci, k in cand:
+            p = fibers[ci]
+            t = p[min(k + 1, len(p) - 1)] - p[max(k - 1, 0)]
+            n = np.linalg.norm(t)
+            tangents.append(t / n if n > 1e-12 else np.zeros(3))
+        lead = next((t for t in tangents if np.linalg.norm(t) > 0), None)
+        if lead is None:
+            continue
+        paths = []
+        for (ci, k), t in zip(cand, tangents):
+            c = float(np.dot(t, lead))
+            if abs(c) < _ba.DIRECTION_COHERENCE:
+                continue
+            p = fibers[ci]
+            path = p[k:] if c > 0 else p[:k + 1][::-1]
+            if len(path) < 3:
+                continue
+            L = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
+            if L <= 1e-9:
+                continue
+            paths.append((path, L))
+            if len(paths) >= _ba.FIBERS_PER_BUNDLE:
+                break
+        if len(paths) < 5:
+            continue
+        lengths = np.array([L for _, L in paths])
+        med = float(np.median(lengths))
+        trail = 0.20 * med
+        defs.append({
+            "el": str(name),
+            "speed": float(_ba.SPEED_FACTOR * med),
+            "trail": float(trail),
+            "cycle": float(lengths.max() + trail),
+            "lens": [int(len(p)) for p, _ in paths],
+            "offs": [float(rng.uniform(0.0, 0.04 * med)) for _ in paths],
+            "pts": _b64(np.vstack([p for p, _ in paths]), np.float32),
+        })
+    return defs
+
+
+def build_glow_payload(brains, tract, electrodes):
+    """Everything the browser needs except the camera (that changes more often)."""
+    ids = polyline_ids(tract)
+    pts = np.asarray(tract.points, dtype=np.float32)
+    colors = np.asarray(tract["direction_rgb"], dtype=np.uint8)
+    order = np.concatenate(ids)
+    cortex = []
+    for mesh in brains:
+        tri = mesh if mesh.is_all_triangles else mesh.triangulate()
+        faces = np.asarray(tri.faces).reshape(-1, 4)[:, 1:]
+        cortex.append({"p": _b64(tri.points, np.float32), "f": _b64(faces, np.uint32)})
+    names = list(electrodes.keys())
+    return {
+        "cortex": cortex,
+        "tract": {"p": _b64(pts[order], np.float32), "c": _b64(colors[order], np.uint8),
+                  "lens": [int(len(i)) for i in ids]},
+        "electrodes": {"names": names,
+                       "p": _b64(np.vstack([electrodes[n] for n in names]), np.float32)
+                       if names else ""},
+        "bundles": glow_bundle_defs(tract, electrodes),
+        "params": {"n_bundles": int(_ba.N_BUNDLES), "samples": int(_ba.TRAIL_SAMPLES)},
+    }
+
+
+GLOW_HTML = """<!doctype html><html><head><meta charset="utf-8">
+<style>
+html,body{margin:0;height:100%;background:#202833;overflow:hidden;font-family:sans-serif}
+#v{width:100%;height:100%;display:block;touch-action:none}
+#hud{position:absolute;left:10px;bottom:8px;color:#9fb0c3;font-size:12px;display:flex;gap:10px;align-items:center}
+#msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#9fb0c3;font-size:14px}
+button{padding:2px 10px;cursor:pointer}
+</style>
+<script type="importmap">{"imports":{"three":"__CDN__/build/three.module.js","three/addons/":"__CDN__/examples/jsm/"}}</script>
+</head><body>
+<canvas id="v"></canvas><div id="msg">Loading 3D scene…</div>
+<div id="hud"><button id="pp">Pause glow</button>
+<span>drag: rotate · wheel: zoom · right-drag: pan</span></div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+const P = __PAYLOAD__;
+const bin = (b, T) => { if (!b) return new T(0); const s = atob(b), u = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return new T(u.buffer); };
+
+const canvas = document.getElementById('v');
+const renderer = new THREE.WebGLRenderer({canvas, antialias: true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setClearColor(0x202833);
+const scene = new THREE.Scene();
+scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(1, 1.5, 2); scene.add(sun);
+
+const box = new THREE.Box3();
+// cortex (translucent, so the fibers inside stay visible)
+for (const c of P.cortex) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(bin(c.p, Float32Array), 3));
+  g.setIndex(new THREE.BufferAttribute(bin(c.f, Uint32Array), 1));
+  g.computeVertexNormals(); g.computeBoundingBox(); box.union(g.boundingBox);
+  scene.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial({color: 0x9DBBD2, roughness: 0.6,
+    transparent: true, opacity: 0.30, depthWrite: false, side: THREE.DoubleSide})));
+}
+// resting fibers, coloured by direction (red L-R, green A-P, blue S-I)
+{
+  const pos = bin(P.tract.p, Float32Array), col = bin(P.tract.c, Uint8Array), idx = [];
+  let o = 0;
+  for (const n of P.tract.lens) { for (let k = 0; k < n - 1; k++) idx.push(o + k, o + k + 1); o += n; }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+  g.setIndex(idx);
+  scene.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({vertexColors: true,
+    transparent: true, opacity: 0.18, depthWrite: false})));
+}
+// sensors
+if (P.electrodes.names.length) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(bin(P.electrodes.p, Float32Array), 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({color: 0xFF4D00, size: 6, sizeAttenuation: false})));
+}
+
+// ---- glow bundles --------------------------------------------------------
+const S = P.params.samples, NB = Math.min(P.params.n_bundles, P.bundles.length);
+const defs = P.bundles.map(d => {
+  const pts = bin(d.pts, Float32Array), fibers = []; let o = 0;
+  d.lens.forEach((n, i) => {
+    const arc = new Float32Array(n);
+    for (let k = 1; k < n; k++) {
+      const a = (o + k) * 3, b = (o + k - 1) * 3;
+      arc[k] = arc[k - 1] + Math.hypot(pts[a] - pts[b], pts[a + 1] - pts[b + 1], pts[a + 2] - pts[b + 2]);
+    }
+    fibers.push({o, n, arc, L: arc[n - 1], off: d.offs[i]}); o += n;
+  });
+  return {el: d.el, speed: d.speed, trail: d.trail, cycle: d.cycle, pts, fibers};
+});
+const maxFib = Math.max(1, ...defs.map(d => d.fibers.length)), maxPts = NB * maxFib * S;
+function glowObjects(size, opacity, additive) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(maxPts * 3), 3));
+  g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(maxPts * 3), 3));
+  g.setDrawRange(0, 0); return g;
+}
+const dot = (() => { const c = document.createElement('canvas'); c.width = c.height = 32;
+  const x = c.getContext('2d'), r = x.createRadialGradient(16, 16, 0, 16, 16, 16);
+  r.addColorStop(0, 'rgba(255,255,255,1)'); r.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = r; x.fillRect(0, 0, 32, 32); return new THREE.CanvasTexture(c); })();
+const mk = (size, opacity) => new THREE.PointsMaterial({map: dot, size, sizeAttenuation: false,
+  vertexColors: true, transparent: true, opacity, depthWrite: false, depthTest: false,
+  blending: THREE.AdditiveBlending});
+const trailG = glowObjects(), headG = glowObjects();
+scene.add(new THREE.Points(trailG, mk(3.5, 0.7)));
+scene.add(new THREE.Points(headG, mk(11, 0.35)));
+const headG2 = glowObjects(); scene.add(new THREE.Points(headG2, mk(4.5, 1.0)));
+
+let active = [];
+function launch(slot, avoid) {
+  const free = defs.filter(d => !avoid.has(d.el));
+  const pool = free.length ? free : defs;
+  return {def: pool[Math.floor(Math.random() * pool.length)], d: 0, slot};
+}
+function init() {
+  active = [];
+  for (let b = 0; b < NB; b++) {
+    const a = launch(b, new Set(active.map(x => x.def.el)));
+    a.d = -a.def.cycle * (b / Math.max(NB, 1)) * 0.6; active.push(a);
+  }
+}
+const CY = [0.49, 0.92, 1.0], WH = [1.0, 0.96, 0.81];
+function step(dt) {
+  const tp = trailG.attributes.position.array, tc = trailG.attributes.color.array;
+  const hp = headG.attributes.position.array, hc = headG.attributes.color.array;
+  const h2 = headG2.attributes.position.array, h2c = headG2.attributes.color.array;
+  let nt = 0, nh = 0;
+  active.forEach((a, bi) => {
+    a.d += a.def.speed * dt;
+    if (a.d > a.def.cycle) {
+      const others = new Set(active.filter((_, j) => j !== bi).map(x => x.def.el)); others.add(a.def.el);
+      active[bi] = a = launch(a.slot, others);
+    }
+    if (a.d < 0) return;
+    const df = a.def;
+    for (const f of df.fibers) {
+      let head = a.d + f.off; if (head <= 0) continue;
+      head = Math.min(head, f.L); const tail = Math.max(0, head - df.trail);
+      if (f.L - tail < 1e-9) continue;
+      let j = 0;
+      for (let s = 0; s < S; s++) {
+        const dist = tail + (head - tail) * s / (S - 1);
+        while (j < f.n - 2 && f.arc[j + 1] < dist) j++;
+        const seg = f.arc[j + 1] - f.arc[j], t = seg > 1e-12 ? (dist - f.arc[j]) / seg : 0;
+        const p0 = (f.o + j) * 3, p1 = (f.o + j + 1) * 3, br = (s + 1) / S;
+        for (let k = 0; k < 3; k++) {
+          tp[nt * 3 + k] = df.pts[p0 + k] + (df.pts[p1 + k] - df.pts[p0 + k]) * t;
+          tc[nt * 3 + k] = CY[k] * br * br * br * 0.5;
+        }
+        if (s === S - 1 && head < f.L) for (let k = 0; k < 3; k++) {
+          hp[nh * 3 + k] = tp[nt * 3 + k]; hc[nh * 3 + k] = CY[k] * 0.6;
+          h2[nh * 3 + k] = tp[nt * 3 + k]; h2c[nh * 3 + k] = WH[k];
+          if (k === 2) nh++;
+        }
+        nt++;
+      }
+    }
+  });
+  trailG.setDrawRange(0, nt); headG.setDrawRange(0, nh); headG2.setDrawRange(0, nh);
+  for (const g of [trailG, headG, headG2]) { g.attributes.position.needsUpdate = true; g.attributes.color.needsUpdate = true; }
+}
+init();
+
+// ---- camera --------------------------------------------------------------
+if (box.isEmpty()) box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+const radius = box.getSize(new THREE.Vector3()).length() / 2;
+const cam = new THREE.PerspectiveCamera(P.camera.angle, 1, radius * 0.01, radius * 50);
+cam.up.set(...P.camera.up); cam.position.set(...P.camera.pos);
+const controls = new OrbitControls(cam, canvas);
+controls.target.set(...P.camera.focal); controls.enableDamping = true; controls.update();
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false); cam.aspect = w / Math.max(h, 1); cam.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize); resize();
+
+let playing = true, last = performance.now();
+document.getElementById('pp').onclick = e => { playing = !playing; e.target.textContent = playing ? 'Pause glow' : 'Play glow'; };
+document.getElementById('msg').remove();
+window.__glow = {frames: 0};
+(function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  if (playing && defs.length) step(dt);
+  controls.update(); renderer.render(scene, cam); window.__glow.frames++;
+  requestAnimationFrame(loop);
+})(performance.now());
+</script></body></html>
 """
+
+
+def glow_page_html(payload, camera):
+    data = json.dumps({**payload, "camera": camera}, separators=(",", ":")).replace("</", "<\\/")
+    return GLOW_HTML.replace("__CDN__", THREE_CDN).replace("__PAYLOAD__", data)
+
+
+def show_html(html_text, height):
+    """st.iframe replaces the deprecated st.components.v1.html."""
+    if hasattr(st, "iframe"):
+        st.iframe(html_text, height=height)
+    else:
+        import streamlit.components.v1 as components
+        components.html(html_text, height=height)
 
 
 class _NullTimer:
@@ -1123,10 +1386,8 @@ class InfantBrainViewer(BundleAnimationMixin):
         self.plotter.set_background(PLOT_BG)
         self.anim_timer = _NullTimer()
         self.anim_pulses = []
-        self.anim_frames = None
-        # The mixin's _animate_step() checks these two "checkboxes".
-        self.tracts_checkbox = _Flag(True)
-        self.animate_checkbox = _Flag(True)
+        self.glow_html = None
+        self._glow_tract = None
         self.status_text = ""
         self._parc_note = ""
 
@@ -1209,38 +1470,27 @@ class InfantBrainViewer(BundleAnimationMixin):
         scalp, electrodes, _, _ = load_template(name)
         return fit_template_to_brain(scalp, electrodes, pv.Box(bounds=bounds))[1]
 
-    def _build_anim_frames(self):
-        """Run the mixin's animation server-side and capture a loop of frames.
-
-        stpyvista exports one static scene, so a Python timer cannot animate it.
-        Instead the same _animate_step() is stepped here and every step is saved
-        as a JPEG; the browser plays them back (see animation_player_html).
-        """
-        from PIL import Image
-        sig = repr((
-            S["age_slider"], S["hemisphere_combo"], S["surface_combo"],
-            S["render_combo"], S["detail_combo"], S.get("tract_sel"),
-            S["parc_radio"], S.get("roi_sel"), S.get("ish_gene_symbol"),
-            S["electrodes_cb"], S["axes_cb"], S["effconn_cb"],
-            id(S.get("loreta_data")), self.plotter.camera_position,
-        ))
-        cached = S.get("_anim_cache")
+    def _build_glow_html(self, hemispheres, surface_type, age):
+        """Export the scene as data for the in-browser WebGL glow viewer."""
+        sig = repr((age, tuple(hemispheres), surface_type, S.get("tract_sel")))
+        cached = S.get("_glow_cache")
         if cached and cached[0] == sig:
-            self.anim_frames = cached[1]       # same scene: skip the slow capture
-            return
-
-        for _ in range(ANIM_WARMUP):
-            self._animate_step()
-        frames = []
-        for _ in range(ANIM_FRAMES):
-            self._animate_step()
-            img = Image.fromarray(self.plotter.screenshot(return_img=True)).convert("RGB")
-            img = img.resize((ANIM_WIDTH, round(ANIM_WIDTH * img.height / img.width)))
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=72)
-            frames.append(base64.b64encode(buf.getvalue()).decode("ascii"))
-        self.anim_frames = frames
-        S["_anim_cache"] = (sig, frames)
+            payload = cached[1]
+        else:
+            t0 = time.time()
+            brains = [m for m in (get_display_mesh(age, h, surface_type, GLOW_REDUCTION)
+                                  for h in hemispheres) if m is not None]
+            payload = build_glow_payload(brains, self._glow_tract, self._animation_electrodes())
+            S["_glow_cache"] = (sig, payload)
+            print(f"[glow] scene exported in {time.time() - t0:.1f}s, "
+                  f"{len(payload['bundles'])} sensor bundles", flush=True)
+        cp = self.plotter.camera_position
+        camera = {
+            "pos": [float(v) for v in cp[0]], "focal": [float(v) for v in cp[1]],
+            "up": [float(v) for v in cp[2]],
+            "angle": float(self.plotter.camera.view_angle),
+        }
+        return glow_page_html(payload, camera)
 
     def _fit_effconn_nodes(self, age):
         raw = S.get("effconn_raw")
@@ -1487,12 +1737,7 @@ class InfantBrainViewer(BundleAnimationMixin):
                         name="tracts",
                     )
                     if show_animate:
-                        # The mixin normally drives this from a QTimer; a static
-                        # export can only show its initial state.
-                        try:
-                            self._setup_animation(tract_display)
-                        except Exception as exc:
-                            print(f"Animation setup failed: {exc}")
+                        self._glow_tract = tract_display    # drawn live in the browser
                 except Exception as exc:
                     print(f"Tract rendering failed: {exc}")
 
@@ -1646,13 +1891,13 @@ class InfantBrainViewer(BundleAnimationMixin):
             else:
                 self.plotter.reset_camera()
 
-            self.anim_frames = None
-            if show_animate and show_tracts and tracts_ready and self.anim_pulses:
+            self.glow_html = None
+            if show_animate and show_tracts and tracts_ready and self._glow_tract is not None:
                 try:
-                    self._build_anim_frames()
+                    self.glow_html = self._build_glow_html(hemispheres, surface_type, age)
                 except Exception as exc:
                     traceback.print_exc()
-                    print(f"Glow frames failed: {exc}")
+                    print(f"Glow scene failed: {exc}")
 
 
 # ------------------------------------------------------------- EEG trace panel
@@ -1885,8 +2130,8 @@ r2[1].checkbox("Show scalp + electrodes", key="electrodes_cb")
 r2[2].checkbox("Show tractography", key="tracts_cb")
 r2[3].checkbox(
     "Animate glow", key="animate_cb", disabled=not tracts_ready,
-    help="Shows a pre-rendered loop of bundles glowing from random EEG sensors "
-         "(takes a few seconds to render; the 3D scene is not rotatable meanwhile).",
+    help="Bundles of fibers glow from random EEG sensors, drawn live in the browser "
+         "(rotatable). Shows cortex, tracts and sensors only.",
 )
 loreta_clicked = r2[4].button("Static LORETA", key="loreta_btn", width="stretch")
 r2[5].checkbox("Show Connectome", key="connectome_cb",
@@ -2056,16 +2301,12 @@ try:
                     Image.fromarray(viewer.plotter.screenshot(return_img=True)).save(
                         buf, format="PNG")
                     S["_shot_png"] = buf.getvalue()
-                if viewer.anim_frames:
-                    import streamlit.components.v1 as components
-                    components.html(
-                        animation_player_html(viewer.anim_frames),
-                        height=int(ANIM_WIDTH * VIEW_SIZE[1] / VIEW_SIZE[0] * 0.95) + 50,
-                    )
+                if viewer.glow_html:
+                    show_html(viewer.glow_html, GLOW_HEIGHT)
                     st.caption(
-                        "Glow is a pre-rendered loop from the current camera angle "
-                        "(use the Axial / Coronal / Sagittal buttons to change it). "
-                        "Untick “Animate glow” to rotate the 3D scene."
+                        "Live glow view: drag to rotate, scroll to zoom. It shows the "
+                        "cortex, tracts and sensors; untick “Animate glow” for the "
+                        "parcellation, gene map and other overlays."
                     )
                 else:
                     stpyvista(viewer.plotter, key="infant_brain_view")
