@@ -1181,10 +1181,13 @@ html,body{margin:0;height:100%;background:#202833;overflow:hidden;font-family:sa
 #hud{position:absolute;left:10px;bottom:8px;color:#9fb0c3;font-size:12px;display:flex;gap:10px;align-items:center}
 #msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#9fb0c3;font-size:14px}
 button{padding:2px 10px;cursor:pointer}
+#lbls{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+.lbl{position:absolute;transform:translate(-50%,-50%);background:rgba(32,40,51,.9);color:#fff;
+font:12px sans-serif;padding:1px 6px;border-radius:6px;white-space:nowrap;will-change:left,top}
 </style>
 <script type="importmap">{"imports":{"three":"__CDN__/build/three.module.js","three/addons/":"__CDN__/examples/jsm/"}}</script>
 </head><body>
-<canvas id="v"></canvas><div id="msg">Loading 3D scene…</div>
+<canvas id="v"></canvas><div id="lbls"></div><div id="msg">Loading 3D scene…</div>
 <div id="hud"><button id="pp">Pause glow</button>
 <span>drag: rotate · wheel: zoom · right-drag: pan</span></div>
 <script type="module">
@@ -1224,11 +1227,38 @@ for (const c of P.cortex) {
   scene.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({vertexColors: true,
     transparent: true, opacity: 0.18, depthWrite: false})));
 }
-// sensors
+// sensors: markers pushed slightly outward of the head, with name tags
+const labels = [];
 if (P.electrodes.names.length) {
+  const raw = bin(P.electrodes.p, Float32Array), n = P.electrodes.names.length;
+  const ctr = new THREE.Vector3(); for (let i = 0; i < n; i++) ctr.add(new THREE.Vector3(raw[i*3], raw[i*3+1], raw[i*3+2]));
+  ctr.divideScalar(n);
+  const diag = box.getSize(new THREE.Vector3()).length() || 1, out = new Float32Array(n * 3);
+  const host = document.getElementById('lbls');
+  for (let i = 0; i < n; i++) {
+    const p = new THREE.Vector3(raw[i*3], raw[i*3+1], raw[i*3+2]);
+    const dir = p.clone().sub(ctr).normalize();
+    const m = p.clone().addScaledVector(dir, 0.03 * diag);
+    out[i*3] = m.x; out[i*3+1] = m.y; out[i*3+2] = m.z;
+    const el = document.createElement('div'); el.className = 'lbl'; el.textContent = P.electrodes.names[i];
+    host.appendChild(el);
+    labels.push({el, pos: m.clone().addScaledVector(dir, 0.035 * diag), dir, ctr});
+  }
   const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(bin(P.electrodes.p, Float32Array), 3));
-  scene.add(new THREE.Points(g, new THREE.PointsMaterial({color: 0xFF4D00, size: 6, sizeAttenuation: false})));
+  g.setAttribute('position', new THREE.BufferAttribute(out, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({color: 0xFF4D00, size: 7, sizeAttenuation: false})));
+}
+const _v = new THREE.Vector3();
+function placeLabels() {
+  const w = window.innerWidth, h = window.innerHeight;
+  for (const l of labels) {
+    // hide tags on the far side of the head (the desktop view hides occluded ones too)
+    const facing = _v.copy(cam.position).sub(l.ctr).dot(l.dir) > 0;
+    _v.copy(l.pos).project(cam);
+    const ok = facing && _v.z < 1 && Math.abs(_v.x) < 1.1 && Math.abs(_v.y) < 1.1;
+    l.el.style.display = ok ? '' : 'none';
+    if (ok) { l.el.style.left = ((_v.x + 1) / 2 * w) + 'px'; l.el.style.top = ((1 - _v.y) / 2 * h) + 'px'; }
+  }
 }
 
 // ---- glow bundles --------------------------------------------------------
@@ -1339,7 +1369,7 @@ window.__glow = {frames: 0};
 (function loop(now) {
   const dt = Math.min((now - last) / 1000, 0.05); last = now;
   if (playing && defs.length) step(dt);
-  controls.update(); renderer.render(scene, cam); window.__glow.frames++;
+  controls.update(); renderer.render(scene, cam); placeLabels(); window.__glow.frames++;
   requestAnimationFrame(loop);
 })(performance.now());
 </script></body></html>
