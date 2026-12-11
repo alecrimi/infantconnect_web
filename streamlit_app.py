@@ -13,6 +13,8 @@ Design notes
   (meshes are shallow-copied before any array is attached to them).
 """
 import html
+import base64
+import difflib
 import importlib
 import io
 import json
@@ -20,6 +22,8 @@ import os
 import re
 import sys
 import traceback
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -364,6 +368,161 @@ def _init_rendering():
 def flash(kind, text):
     """Message shown at the top of the next run (after st.rerun)."""
     S.setdefault("_flash", []).append((kind, text))
+
+
+# ------------------------------------------------- Allen Human ISH gene query
+def allen_rma_json(criteria, timeout=25, include=None, num_rows="all"):
+    """Fetch JSON from the Allen RMA SectionDataSet endpoint."""
+    base = "https://api.brain-map.org/api/v2/data/SectionDataSet/query.json"
+    params = {"criteria": criteria, "num_rows": str(num_rows)}
+    if include:
+        params["include"] = include
+    request = urllib.request.Request(
+        base + "?" + urllib.parse.urlencode(params),
+        headers={"User-Agent": "InfantBrainViewer/1.0"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if payload.get("success") is False:
+        raise RuntimeError(str(payload.get("msg", "Allen Atlas API query failed")))
+    return payload.get("msg", [])
+
+
+def normalise_region_text(value):
+    value = str(value or "").lower()
+    value = re.sub(r"\b(left|right|lh|rh|hemisphere)\b", " ", value)
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+    return " ".join(value.split())
+
+
+_REGION_ALIASES = {
+    "middle frontal gyrus": "frontal mid",
+    "superior frontal gyrus": "frontal sup",
+    "inferior frontal gyrus": "frontal inf",
+    "middle temporal gyrus": "temporal mid",
+    "superior temporal gyrus": "temporal sup",
+    "inferior temporal gyrus": "temporal inf",
+    "superior parietal lobule": "parietal sup",
+    "inferior parietal lobule": "parietal inf",
+    "precentral gyrus": "precentral",
+    "postcentral gyrus": "postcentral",
+    "parahippocampal gyrus": "parahippocampal",
+    "cingulate gyrus": "cingulum",
+    "calcarine cortex": "calcarine",
+    "lingual gyrus": "lingual",
+    "fusiform gyrus": "fusiform",
+    "angular gyrus": "angular",
+    "supramarginal gyrus": "supramarginal",
+}
+
+
+def region_match_score(allen_name, infant_name, allen_acronym="", infant_acronym=""):
+    """Conservative name/acronym similarity for cross-atlas ROI matching."""
+    aa, ia = normalise_region_text(allen_acronym), normalise_region_text(infant_acronym)
+    if aa and ia and aa == ia:
+        return 1.0
+    a, b = normalise_region_text(allen_name), normalise_region_text(infant_name)
+    for phrase, replacement in _REGION_ALIASES.items():
+        a = a.replace(phrase, replacement)
+        b = b.replace(phrase, replacement)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    a_tokens, b_tokens = set(a.split()), set(b.split())
+    overlap = len(a_tokens & b_tokens) / max(1, min(len(a_tokens), len(b_tokens)))
+    return max(difflib.SequenceMatcher(None, a, b).ratio(), 0.72 * overlap)
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=32)
+def query_allen_human_ish(gene):
+    """Human ISH experiments for a gene, as [{name, acronym, value, dataset_id}]."""
+    safe_gene = re.sub(r"[^A-Za-z0-9_.-]", "", gene).upper()
+    if not safe_gene:
+        return []
+    include = "genes,products,specimen(structure,donor(organism))"
+    datasets = allen_rma_json(
+        f"[failed$eqfalse],genes[acronym$eq'{safe_gene}']", include=include)
+    if not datasets:
+        datasets = allen_rma_json(
+            f"[failed$eqfalse],genes[name$il'%{safe_gene}%']", include=include)
+
+    mapped = []
+    for dataset in datasets if isinstance(datasets, list) else []:
+        products = dataset.get("products") or []
+        product_text = " ".join(
+            str(v) for product in products if isinstance(product, dict)
+            for v in (product.get("name", ""), product.get("abbreviation", ""))
+        ).lower()
+        specimen = dataset.get("specimen") or {}
+        donor = specimen.get("donor") or {}
+        organism = donor.get("organism") or {}
+        donor_text = " ".join(
+            str(donor.get(k, "")) for k in ("name", "age", "age_name")
+        ).lower() + " " + " ".join(
+            str(organism.get(k, "")) for k in ("name", "scientific_name")
+        ).lower()
+        human = ("human" in product_text or "homo sapiens" in donor_text
+                 or "human" in str(dataset.get("name", "")).lower())
+        if not human and (products or donor):
+            continue
+        structure = specimen.get("structure") or {}
+        location = (specimen.get("tissue_location") or structure.get("name")
+                    or structure.get("acronym") or "")
+        if location:
+            mapped.append({"name": str(location), "acronym": "", "value": 1.0,
+                           "dataset_id": dataset.get("id")})
+    return mapped
+
+
+def project_ish_regions_to_infant_aal(allen_regions, age, parcellation):
+    """Map Allen anatomical names to Infant-AAL labels -> {(hemi, label): value}."""
+    if not parcellation.available:
+        raise RuntimeError("Infant AAL data are unavailable. Prepare the parcellation first.")
+    catalog = {}
+    for hemi in ("left", "right"):
+        mesh = get_mesh(age, hemi, "outer")
+        if mesh is None:
+            continue
+        labels = parcellation.get_labels(age, hemi, mesh.n_points)
+        if labels is None:
+            continue
+        for label in np.unique(labels):
+            if int(label) <= 0:
+                continue
+            info = parcellation.get_region_info(int(label))
+            if info:
+                catalog[(hemi, int(label))] = info
+    if not catalog:
+        raise RuntimeError("No Infant AAL ROI labels are available for this age.")
+
+    by_region = {}
+    for item in allen_regions:
+        by_region.setdefault((item["name"], item.get("acronym", "")), []).append(
+            float(item["value"]))
+
+    projected = {}
+    for (name, acronym), values in by_region.items():
+        value = float(np.mean(values))
+        side = (name + " " + acronym).lower()
+        if re.search(r"\b(left|lh)\b", side):
+            hemis = ("left",)
+        elif re.search(r"\b(right|rh)\b", side):
+            hemis = ("right",)
+        else:
+            hemis = ("left", "right")
+        for hemi in hemis:
+            best_key, best_score = None, 0.0
+            for key, info in catalog.items():
+                if key[0] != hemi:
+                    continue
+                score = region_match_score(name, info.get("full_name", ""),
+                                           acronym, info.get("acronym", ""))
+                if score > best_score:
+                    best_key, best_score = key, score
+            if best_key is not None and best_score >= 0.45:   # reject weak matches
+                projected.setdefault(best_key, []).append(value)
+    return {k: float(np.mean(v)) for k, v in projected.items()}
 
 
 # ----------------------------------------------------------------- cached data
@@ -898,6 +1057,45 @@ class _NullSignal:
         pass
 
 
+class _Flag:
+    """Stand-in for the QCheckBox the animation mixin queries."""
+    def __init__(self, value=True):
+        self.value = value
+
+    def isChecked(self):
+        return self.value
+
+
+ANIM_FRAMES = 90        # frames in the glow loop (~3 s at 30 fps)
+ANIM_WARMUP = 12        # steps skipped so every staggered bundle is already running
+ANIM_WIDTH = 960        # px, frames are downscaled to this width
+ANIM_FPS = 30
+
+
+def animation_player_html(frames, fps=ANIM_FPS):
+    """Self-contained canvas player for a list of base64 JPEG frames."""
+    data = json.dumps(frames)
+    return f"""
+<div style="font-family:sans-serif;color:#ccc">
+  <canvas id="c" style="width:100%;border-radius:6px;background:#202833"></canvas>
+  <div style="margin-top:4px;font-size:13px">
+    <button id="b" style="padding:2px 10px">Pause</button>
+    <span style="opacity:.7;margin-left:8px">pre-rendered glow loop</span>
+  </div>
+</div>
+<script>
+const F = {data};
+const imgs = F.map(b => {{ const i = new Image(); i.src = 'data:image/jpeg;base64,' + b; return i; }});
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+let k = 0, playing = true;
+imgs[0].onload = () => {{ c.width = imgs[0].naturalWidth; c.height = imgs[0].naturalHeight; draw(); }};
+function draw() {{ if (imgs[k].complete) ctx.drawImage(imgs[k], 0, 0); }}
+setInterval(() => {{ if (playing) {{ k = (k + 1) % imgs.length; draw(); }} }}, {int(1000 / fps)});
+document.getElementById('b').onclick = e => {{ playing = !playing; e.target.textContent = playing ? 'Pause' : 'Play'; }};
+</script>
+"""
+
+
 class _NullTimer:
     """Stand-in for the QTimer the animation mixin expects (no event loop here)."""
     timeout = _NullSignal()
@@ -925,6 +1123,10 @@ class InfantBrainViewer(BundleAnimationMixin):
         self.plotter.set_background(PLOT_BG)
         self.anim_timer = _NullTimer()
         self.anim_pulses = []
+        self.anim_frames = None
+        # The mixin's _animate_step() checks these two "checkboxes".
+        self.tracts_checkbox = _Flag(True)
+        self.animate_checkbox = _Flag(True)
         self.status_text = ""
         self._parc_note = ""
 
@@ -996,6 +1198,49 @@ class InfantBrainViewer(BundleAnimationMixin):
             )
         except Exception as exc:
             print(f"ROI highlight failed: {type(exc).__name__}: {exc}")
+
+    def _animation_electrodes(self):
+        """Electrode positions in the brain-fitted frame used by the tracts."""
+        age = self._nearest_age(S["age_slider"])
+        name = pick_scalp_template(S["age_slider"])
+        bounds = reference_bounds(age)
+        if name is None or bounds is None:
+            return {}
+        scalp, electrodes, _, _ = load_template(name)
+        return fit_template_to_brain(scalp, electrodes, pv.Box(bounds=bounds))[1]
+
+    def _build_anim_frames(self):
+        """Run the mixin's animation server-side and capture a loop of frames.
+
+        stpyvista exports one static scene, so a Python timer cannot animate it.
+        Instead the same _animate_step() is stepped here and every step is saved
+        as a JPEG; the browser plays them back (see animation_player_html).
+        """
+        from PIL import Image
+        sig = repr((
+            S["age_slider"], S["hemisphere_combo"], S["surface_combo"],
+            S["render_combo"], S["detail_combo"], S.get("tract_sel"),
+            S["parc_radio"], S.get("roi_sel"), S.get("ish_gene_symbol"),
+            S["electrodes_cb"], S["axes_cb"], S["effconn_cb"],
+            id(S.get("loreta_data")), self.plotter.camera_position,
+        ))
+        cached = S.get("_anim_cache")
+        if cached and cached[0] == sig:
+            self.anim_frames = cached[1]       # same scene: skip the slow capture
+            return
+
+        for _ in range(ANIM_WARMUP):
+            self._animate_step()
+        frames = []
+        for _ in range(ANIM_FRAMES):
+            self._animate_step()
+            img = Image.fromarray(self.plotter.screenshot(return_img=True)).convert("RGB")
+            img = img.resize((ANIM_WIDTH, round(ANIM_WIDTH * img.height / img.width)))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=72)
+            frames.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+        self.anim_frames = frames
+        S["_anim_cache"] = (sig, frames)
 
     def _fit_effconn_nodes(self, age):
         raw = S.get("effconn_raw")
@@ -1186,6 +1431,38 @@ class InfantBrainViewer(BundleAnimationMixin):
                             specular=0.24, specular_power=28, reset_camera=False,
                         )
 
+                ish_map = S.get("ish_gene_map")
+                if ish_map:
+                    try:
+                        full_mesh = get_mesh(age, hemi, surface_type)
+                        gene_labels = self.parcellation.get_labels(
+                            age, hemi, full_mesh.n_points)
+                        if gene_labels is not None:
+                            gene_values = np.full(full_mesh.n_points, np.nan, dtype=float)
+                            for (m_hemi, roi_label), expr in ish_map.items():
+                                if m_hemi == hemi:
+                                    gene_values[gene_labels == int(roi_label)] = expr
+                            if np.isfinite(gene_values).any():
+                                gene_mesh = full_mesh.copy()     # never touch the cache
+                                gene_mesh["allen_ish_expression"] = gene_values
+                                lo = float(np.nanmin(gene_values))
+                                hi = float(np.nanmax(gene_values))
+                                self.plotter.add_mesh(
+                                    gene_mesh, scalars="allen_ish_expression",
+                                    cmap="plasma", clim=[lo, hi if hi > lo else lo + 1e-6],
+                                    nan_opacity=0.0, opacity=0.92,
+                                    show_scalar_bar=True,
+                                    scalar_bar_args={
+                                        "title": f"Allen ISH · {S.get('ish_gene_symbol')}",
+                                        "color": "white", "title_font_size": 14,
+                                        "label_font_size": 12, "n_labels": 4,
+                                    },
+                                    smooth_shading=True, lighting=False,
+                                    reset_camera=False, name=f"allen_ish_{hemi}",
+                                )
+                    except Exception as exc:
+                        print(f"ISH overlay failed: {type(exc).__name__}: {exc}")
+
                 if parc_mode:
                     self._add_parcellation(age, hemi, surface_type, parc_mode)
                     if sel[0] == hemi:
@@ -1227,6 +1504,9 @@ class InfantBrainViewer(BundleAnimationMixin):
             extras = []
             if show_electrodes:
                 extras.append("scalp+electrodes")
+            if S.get("ish_gene_map"):
+                extras.append(f"Allen ISH {S.get('ish_gene_symbol')} "
+                              f"({len(S['ish_gene_map'])} ROIs)")
             if show_tracts and tracts_ready:
                 extras.append(f"tracts: {tract_label(S.get('tract_sel', ALL_TRACTS))}")
             if show_animate and show_tracts:
@@ -1366,6 +1646,14 @@ class InfantBrainViewer(BundleAnimationMixin):
             else:
                 self.plotter.reset_camera()
 
+            self.anim_frames = None
+            if show_animate and show_tracts and tracts_ready and self.anim_pulses:
+                try:
+                    self._build_anim_frames()
+                except Exception as exc:
+                    traceback.print_exc()
+                    print(f"Glow frames failed: {exc}")
+
 
 # ------------------------------------------------------------- EEG trace panel
 @st.fragment
@@ -1465,6 +1753,35 @@ for _k, _v in {
 # ---- pre-pass: state that decides which widgets are enabled -------------------
 if S.pop("_uncheck_effconn", False):
     S["effconn_cb"] = False
+
+_ish_gene = S.pop("_ish_request", None)
+if _ish_gene == "":                              # "Clear"
+    S["ish_gene_map"], S["ish_gene_symbol"] = None, None
+elif _ish_gene:
+    # Like the desktop viewer, a new query replaces other overlays.
+    S["ish_gene_map"], S["ish_gene_symbol"] = None, None
+    S["loreta_data"] = S["connectome_data"] = None
+    S["effconn_matrix"] = S["effconn_nodes"] = None
+    S["effconn_cb"] = S["connectome_cb"] = S["tracts_cb"] = S["animate_cb"] = False
+    try:
+        with st.spinner(f"Querying Allen Human Brain Atlas ISH for {_ish_gene} ..."):
+            _records = query_allen_human_ish(_ish_gene)
+            if not _records:
+                st.warning(f"No Human Brain Atlas ISH experiment found for “{_ish_gene}”.")
+            else:
+                _proj = project_ish_regions_to_infant_aal(
+                    _records, nearest_age(S["age_slider"]), parcellation)
+                if not _proj:
+                    st.warning(
+                        f"Allen returned {len(_records)} ISH region records for "
+                        f"{_ish_gene}, but none matched Infant AAL with sufficient confidence.")
+                else:
+                    S["ish_gene_map"], S["ish_gene_symbol"] = _proj, _ish_gene.upper()
+                    st.success(f"Allen Human ISH · {_ish_gene.upper()} · mapped to "
+                               f"{len(_proj)} Infant AAL ROI(s)")
+    except Exception as exc:
+        traceback.print_exc()
+        st.error(f"Could not retrieve or map Allen ISH data: {type(exc).__name__}: {exc}")
 if not parcellation.available:
     S["parc_radio"] = PARC_MODES[0]
 
@@ -1566,7 +1883,11 @@ r2 = st.columns([1, 1.3, 1.2, 1, 1, 1.2, 1.2])
 r2[0].checkbox("Show 3D axes", key="axes_cb")
 r2[1].checkbox("Show scalp + electrodes", key="electrodes_cb")
 r2[2].checkbox("Show tractography", key="tracts_cb")
-r2[3].checkbox("Animate glow", key="animate_cb", disabled=not tracts_ready)
+r2[3].checkbox(
+    "Animate glow", key="animate_cb", disabled=not tracts_ready,
+    help="Shows a pre-rendered loop of bundles glowing from random EEG sensors "
+         "(takes a few seconds to render; the 3D scene is not rotatable meanwhile).",
+)
 loreta_clicked = r2[4].button("Static LORETA", key="loreta_btn", width="stretch")
 r2[5].checkbox("Show Connectome", key="connectome_cb",
                disabled=S.get("loreta_data") is None)
@@ -1592,6 +1913,26 @@ st.radio(
     help=None if parcellation.available
     else "Run prepare_infant_aal.py first (no parcellation/ folder found)",
 )
+
+with st.form("ish_form", border=False):
+    g = st.columns([1.2, 2, 1.2, 1, 3])
+    g[0].markdown("**Allen ISH gene:**")
+    _gene_text = g[1].text_input(
+        "Gene", key="ish_gene_input", label_visibility="collapsed",
+        placeholder="e.g. RELN, GAD1, SLC17A7",
+        help="Search the Allen Human Brain Atlas ISH experiments by gene symbol or name",
+    )
+    _ish_go = g[2].form_submit_button("ISH Gene map", width="stretch")
+    _ish_clear = g[3].form_submit_button(
+        "Clear", width="stretch", disabled=not S.get("ish_gene_map"))
+if _ish_go and _gene_text.strip():
+    S["_ish_request"] = _gene_text.strip()
+    st.rerun()
+elif _ish_go:
+    st.info("Enter a gene symbol or name.")
+elif _ish_clear:
+    S["_ish_request"] = ""
+    st.rerun()
 
 e = st.columns([1.4, 1, 1, 2.4, 1])
 e[0].selectbox("Eff.Connectivity:", ["Granger causality", "Transfer entropy"],
@@ -1715,7 +2056,19 @@ try:
                     Image.fromarray(viewer.plotter.screenshot(return_img=True)).save(
                         buf, format="PNG")
                     S["_shot_png"] = buf.getvalue()
-                stpyvista(viewer.plotter, key="infant_brain_view")
+                if viewer.anim_frames:
+                    import streamlit.components.v1 as components
+                    components.html(
+                        animation_player_html(viewer.anim_frames),
+                        height=int(ANIM_WIDTH * VIEW_SIZE[1] / VIEW_SIZE[0] * 0.95) + 50,
+                    )
+                    st.caption(
+                        "Glow is a pre-rendered loop from the current camera angle "
+                        "(use the Axial / Coronal / Sagittal buttons to change it). "
+                        "Untick “Animate glow” to rotate the 3D scene."
+                    )
+                else:
+                    stpyvista(viewer.plotter, key="infant_brain_view")
         except Exception as exc:
             traceback.print_exc()
             st.error(f"Display error: {exc}")
