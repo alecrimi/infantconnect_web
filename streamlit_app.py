@@ -50,6 +50,9 @@ def _sibling(name):
 compute_effective_connectivity = _sibling("effconn").compute_effective_connectivity
 BundleAnimationMixin = _sibling("bundle_animation").BundleAnimationMixin
 ParcellationStore = _sibling("parcellation").ParcellationStore
+_ts = _sibling("tract_selector")
+ALL_TRACTS, read_tract_groups, tract_options, tract_label = (
+    _ts.ALL_TRACTS, _ts.read_tract_groups, _ts.tract_options, _ts.tract_label)
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = ROOT / "atlas.json"
@@ -268,7 +271,7 @@ def fit_template_to_brain(scalp, electrode_positions, reference_mesh,
     return scalp, {name: f(pos) for name, pos in electrode_positions.items()}
 
 
-def fit_tracts_to_brain(tracts, reference_mesh, margin=0.95):
+def fit_tracts_to_brain(tracts, reference_mesh, margin=0.95, source_bounds=None):
     tracts = tracts.copy()
 
     b = np.asarray(reference_mesh.bounds)
@@ -276,7 +279,8 @@ def fit_tracts_to_brain(tracts, reference_mesh, margin=0.95):
     b_size = b_hi - b_lo
     b_center = (b_lo + b_hi) / 2
 
-    t = np.asarray(tracts.bounds)
+    # Whole-atlas bounds keep a single tract at its true size and position.
+    t = np.asarray(tracts.bounds if source_bounds is None else source_bounds)
     t_lo, t_hi = t[[0, 2, 4]], t[[1, 3, 5]]
     t_size = np.maximum(t_hi - t_lo, 1e-6)
     t_center = (t_lo + t_hi) / 2
@@ -475,35 +479,57 @@ def load_tracts():
     if not files:
         raise FileNotFoundError("no cluster files")
 
-    parts = []
+    MAX_FIBERS_PER_CLUSTER = 100
+    parts, bounds = {}, []
     for i, path in enumerate(files):
         try:
             m = pv.read(str(path))
             if m.n_points > 0:
+                bounds.append(m.bounds)
                 m.cell_data["cluster_id"] = np.full(m.n_cells, i, dtype=np.int32)
-                parts.append(m)
+                if m.n_cells > MAX_FIBERS_PER_CLUSTER:
+                    keep = np.linspace(0, m.n_cells - 1, MAX_FIBERS_PER_CLUSTER).astype(int)
+                    m = m.extract_cells(keep)
+                parts[path.name.lower()] = m
         except Exception:
             pass
     if not parts:
         raise ValueError("all reads failed")
 
+    groups = {code: sorted(names & parts.keys())
+              for code, names in read_tract_groups(TRACT_DIR).items()
+              if names & parts.keys()}
+    if not groups:
+        print(f"No usable T_*.mrml files in {TRACT_DIR}; only 'All tracts' offered.")
+    bb = np.asarray(bounds)
+    full = np.empty(6)
+    full[0::2] = bb[:, 0::2].min(axis=0)
+    full[1::2] = bb[:, 1::2].max(axis=0)
+    return {"parts": parts, "groups": groups, "bounds": full}
+
+
+@st.cache_resource(show_spinner=False, max_entries=64)
+def get_tract_mesh(code):
+    """Merged, subsampled fibers of one anatomical tract (or all of them)."""
+    atlas = load_tracts()
+    names = sorted(atlas["parts"]) if code == ALL_TRACTS else atlas["groups"][code]
+    parts = [atlas["parts"][n] for n in names]
     merged = parts[0]
     for i in range(1, len(parts), 100):
         merged = pv.merge([merged] + parts[i:i + 100], merge_points=False)
-
     TARGET_FIBERS = 2000
-    if merged.n_cells > TARGET_FIBERS:
-        stride = max(1, merged.n_cells // TARGET_FIBERS)
-        merged = merged.extract_cells(list(range(0, merged.n_cells, stride)))
-    return merged
+    stride = max(1, merged.n_cells // TARGET_FIBERS)
+    return merged.extract_cells(np.arange(0, merged.n_cells, stride))
 
 
 @st.cache_resource(show_spinner=False, max_entries=8)
-def get_tract_display(age):
-    merged = load_tracts()
+def get_tract_display(age, code=ALL_TRACTS):
+    merged = get_tract_mesh(code)
     bounds = reference_bounds(age)
     if bounds is not None:
-        display = fit_tracts_to_brain(merged, pv.Box(bounds=bounds), margin=0.95)
+        display = fit_tracts_to_brain(
+            merged, pv.Box(bounds=bounds), margin=0.95,
+            source_bounds=load_tracts()["bounds"])
     else:
         display = merged.copy()
     return add_direction_colors(display)
@@ -1169,7 +1195,7 @@ class InfantBrainViewer(BundleAnimationMixin):
 
             if show_tracts and tracts_ready:
                 try:
-                    tract_display = get_tract_display(age)
+                    tract_display = get_tract_display(age, S.get("tract_sel", ALL_TRACTS))
                     self.plotter.add_mesh(
                         tract_display,
                         scalars="direction_rgb",
@@ -1202,7 +1228,7 @@ class InfantBrainViewer(BundleAnimationMixin):
             if show_electrodes:
                 extras.append("scalp+electrodes")
             if show_tracts and tracts_ready:
-                extras.append("tracts")
+                extras.append(f"tracts: {tract_label(S.get('tract_sel', ALL_TRACTS))}")
             if show_animate and show_tracts:
                 extras.append("animation")
             if loreta_data is not None:
@@ -1462,6 +1488,15 @@ else:
 tracts_ready = bool(S.get("_tracts_ready")) and S["tracts_cb"]
 if not tracts_ready:
     S["animate_cb"] = False
+else:
+    with st.sidebar:
+        st.subheader("Tracts")
+        _opts = tract_options(load_tracts()["groups"])
+        _labels = dict(_opts)
+        if S.get("tract_sel") not in _labels:
+            S["tract_sel"] = ALL_TRACTS
+        st.radio("Anatomical tract:", [c for c, _ in _opts], key="tract_sel",
+                 format_func=_labels.get, label_visibility="collapsed")
 if S.get("loreta_data") is None:
     S["connectome_cb"] = False
 
